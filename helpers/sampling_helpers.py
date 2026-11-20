@@ -1,19 +1,18 @@
 """Sampling helpers for windowed and looping generation workflows."""
 
 import copy
-from collections.abc import Mapping
 import logging
+from collections.abc import Mapping
 from typing import Any, Optional, Sequence
 
 import torch
 import torch.nn.functional as F
 import torchaudio
-
-import comfy.model_management
-import comfy.utils
 from comfy.nested_tensor import NestedTensor
 from comfy_extras.nodes_custom_sampler import SamplerCustomAdvanced, SplitSigmas
-from tqdm import tqdm
+
+from .video_helpers import _H3SegmentInt as _H3SegmentInt
+from .video_helpers import split_h3_video_components_into_segments as split_h3_video_components_into_segments
 
 LOGGER = logging.getLogger("ComfyUI-UtilsCollection.sampling")
 
@@ -51,15 +50,7 @@ H3_CHUNK_SECONDS_OPTIONS = [
     "20.04s (481 frames)",
 ]
 
-H3_OVERLAP_SECONDS_OPTIONS = [
-    "0.00s (no overlap)",
-    "0.21s (5 frames)",
-    "0.92s (22 frames)",
-    "1.62s (39 frames)",
-    "2.33s (56 frames)",
-    "3.04s (73 frames)",
-    "3.75s (90 frames)",
-]
+H3_OVERLAP_SECONDS_OPTIONS = ["0.00s (no overlap)", "0.21s (5 frames)", "0.92s (22 frames)", "1.62s (39 frames)", "2.33s (56 frames)", "3.04s (73 frames)", "3.75s (90 frames)"]
 
 
 def parse_h3_seconds_option(option_str: Any, default_frames: int = 0) -> int:
@@ -69,6 +60,7 @@ def parse_h3_seconds_option(option_str: Any, default_frames: int = 0) -> int:
     if not isinstance(option_str, str):
         return default_frames
     import re
+
     match = re.search(r"\((\d+)\s*frames?\)", option_str)
     if match:
         return int(match.group(1))
@@ -80,6 +72,7 @@ def parse_h3_seconds_option(option_str: Any, default_frames: int = 0) -> int:
         if val <= 0:
             return 0
         from .parameter_helpers import h3_video_length_from_seconds
+
         return h3_video_length_from_seconds(val)
     except Exception:
         return default_frames
@@ -153,12 +146,7 @@ def h3_unpack_av(latent_dict: dict[str, Any], label: str = "latent") -> tuple[to
     raise TypeError(f"{label} has unexpected type {type(samples)}")
 
 
-def h3_pack_av(
-    orig_dict: dict[str, Any],
-    video_tensor: torch.Tensor,
-    audio_tensor: Optional[torch.Tensor] = None,
-    noise_mask: Optional[Any] = None,
-) -> dict[str, Any]:
+def h3_pack_av(orig_dict: dict[str, Any], video_tensor: torch.Tensor, audio_tensor: Optional[torch.Tensor] = None, noise_mask: Optional[Any] = None) -> dict[str, Any]:
     """Package video and audio tensors into an H3 AV latent dictionary."""
     out = dict(orig_dict) if isinstance(orig_dict, dict) else {}
     if audio_tensor is not None:
@@ -185,26 +173,13 @@ def h3_split_noise_mask(latent_dict: dict[str, Any]) -> tuple[Optional[torch.Ten
     return None, m
 
 
-def prepare_h3_source_audio(
-    audio: dict[str, Any],
-    audio_vae: Any,
-    audio_template: torch.Tensor,
-    total_frames: int,
-) -> tuple[torch.Tensor, dict[str, Any]]:
+def prepare_h3_source_audio(audio: dict[str, Any], audio_vae: Any, audio_template: torch.Tensor, total_frames: int) -> tuple[torch.Tensor, dict[str, Any]]:
     """Fit raw source audio to an H3 clip and encode it into its audio latent."""
     if not isinstance(audio, Mapping) or not torch.is_tensor(audio.get("waveform")):
         raise ValueError("UC_H3LoopSampler source_audio must contain a waveform tensor.")
     waveform = audio["waveform"]
     sample_rate = audio.get("sample_rate")
-    if (
-        waveform.ndim != 3
-        or waveform.shape[1] not in (1, 2)
-        or waveform.shape[-1] < 1
-        or not torch.is_floating_point(waveform)
-        or not torch.isfinite(waveform).all()
-        or not isinstance(sample_rate, (int, float))
-        or sample_rate <= 0
-    ):
+    if waveform.ndim != 3 or waveform.shape[1] not in (1, 2) or waveform.shape[-1] < 1 or not torch.is_floating_point(waveform) or not torch.isfinite(waveform).all() or not isinstance(sample_rate, (int, float)) or sample_rate <= 0:
         raise ValueError("UC_H3LoopSampler source_audio requires a finite mono or stereo waveform and positive sample rate.")
     if audio_vae is None or not callable(getattr(audio_vae, "encode", None)):
         raise ValueError("UC_H3LoopSampler source_audio requires an audio_vae input.")
@@ -245,6 +220,7 @@ def check_core_per_row_masking() -> bool:
     """Check if installed ComfyUI core provides per-row continuous masking."""
     try:
         import comfy.ldm.minimax.model as mm
+
         return hasattr(mm, "mask_row_values")
     except Exception:
         return False
@@ -254,6 +230,7 @@ def check_core_any_index_guides() -> bool:
     """Check if installed ComfyUI core allows keyframe guides at arbitrary indices."""
     try:
         import comfy.ldm.minimax.model as mm
+
         return hasattr(mm, "PackedLayout")
     except Exception:
         return False
@@ -261,7 +238,7 @@ def check_core_any_index_guides() -> bool:
 
 def chunk_noise(noise: Any, index: int) -> Any:
     """Return a unique noise object per chunk with index added to seed.
-    
+
     Prevents identical noise initialization across chunks which causes motion stutter and seam rewinds.
     """
     if index == 0 or noise is None or not hasattr(noise, "seed"):
@@ -274,14 +251,9 @@ def chunk_noise(noise: Any, index: int) -> Any:
     return n
 
 
-def plan_h3_schedule(
-    total_frames: int,
-    window_frames: int = 124,
-    overlap_frames: int = 22,
-    segment_lengths: Optional[Sequence[int]] = None,
-) -> tuple[int, int, list[dict[str, Any]], list[tuple[int, int]]]:
+def plan_h3_schedule(total_frames: int, window_frames: int = 124, overlap_frames: int = 22, segment_lengths: Optional[Sequence[int]] = None) -> tuple[int, int, list[dict[str, Any]], list[tuple[int, int]]]:
     """Single authoritative scheduler for MiniMax H3 windowed sampling and reference slicing.
-    
+
     Returns:
         (total_latents, total_audio_latents, window_records, frame_spans)
         where each window_record is a dict:
@@ -378,35 +350,15 @@ def plan_h3_schedule(
         carried_v = min(max(0, prev_end - v0), v1 - v0) if i > 0 else 0
         carried_a = (h3_audio_idx_at_video_latent(v0 + carried_v, total_v, total_a) - a0) if carried_v > 0 else 0
 
-        window_records.append({
-            "chunk_index": i,
-            "v0": v0,
-            "v1": v1,
-            "a0": a0,
-            "a1": a1,
-            "carried_v": carried_v,
-            "carried_a": carried_a,
-            "frame_start": f_start,
-            "frame_end": f_end,
-        })
+        window_records.append({"chunk_index": i, "v0": v0, "v1": v1, "a0": a0, "a1": a1, "carried_v": carried_v, "carried_a": carried_a, "frame_start": f_start, "frame_end": f_end})
         frame_spans.append((f_start, f_end))
 
     return total_v, total_a, window_records, frame_spans
 
 
-def plan_h3_windows(
-    total_frames: int,
-    window_frames: int,
-    overlap_frames: int,
-    segment_lengths: Optional[Sequence[int]] = None,
-) -> list[tuple[int, int]]:
+def plan_h3_windows(total_frames: int, window_frames: int, overlap_frames: int, segment_lengths: Optional[Sequence[int]] = None) -> list[tuple[int, int]]:
     """Backward compatible wrapper around plan_h3_schedule."""
-    _, _, records, _ = plan_h3_schedule(
-        total_frames=total_frames,
-        window_frames=window_frames,
-        overlap_frames=overlap_frames,
-        segment_lengths=segment_lengths,
-    )
+    _, _, records, _ = plan_h3_schedule(total_frames=total_frames, window_frames=window_frames, overlap_frames=overlap_frames, segment_lengths=segment_lengths)
     return [(r["v0"], r["v1"]) for r in records]
 
 
@@ -454,20 +406,7 @@ def strip_stale_keyframes(cond: Any) -> list[Any]:
     return out
 
 
-def build_carry_noise_mask(
-    sub_v: torch.Tensor,
-    sub_a: Optional[torch.Tensor],
-    carried_v: int,
-    carried_a: int,
-    strength_v: float,
-    strength_a: float,
-    master_mask_v: Optional[torch.Tensor],
-    master_mask_a: Optional[torch.Tensor],
-    v0: int,
-    v1: int,
-    a0: int,
-    a1: int,
-) -> Any:
+def build_carry_noise_mask(sub_v: torch.Tensor, sub_a: Optional[torch.Tensor], carried_v: int, carried_a: int, strength_v: float, strength_a: float, master_mask_v: Optional[torch.Tensor], master_mask_a: Optional[torch.Tensor], v0: int, v1: int, a0: int, a1: int) -> Any:
     """Build nested carry noise mask ensuring previous chunk tail is preserved."""
     vm = torch.ones([sub_v.shape[0], 1] + list(sub_v.shape[2:]), dtype=torch.float32, device=sub_v.device)
     if master_mask_v is not None:
@@ -488,18 +427,7 @@ def build_carry_noise_mask(
     return NestedTensor([vm, am]) if am is not None else vm
 
 
-def run_chunk_sampling(
-    noise: Any,
-    guider: Any,
-    sampler: Any,
-    sigmas: torch.Tensor,
-    latent_dict: dict[str, Any],
-    start_step: int = 0,
-    end_step: int = 1000,
-    phase2_sampler: Optional[Any] = None,
-    phase2_guider: Optional[Any] = None,
-    phase2_start_step: int = 0,
-) -> dict[str, Any]:
+def run_chunk_sampling(noise: Any, guider: Any, sampler: Any, sigmas: torch.Tensor, latent_dict: dict[str, Any], start_step: int = 0, end_step: int = 1000, phase2_sampler: Optional[Any] = None, phase2_guider: Optional[Any] = None, phase2_start_step: int = 0) -> dict[str, Any]:
     """Run one chunk's schedule using SamplerCustomAdvanced and SplitSigmas."""
     start = max(0, int(start_step))
     curr_sigmas = sigmas
@@ -607,26 +535,15 @@ def start_sampling_loop(
         target_f = h3_snap_frame_count(needed_frames)
         target_v = h3_frames_to_latents(target_f)
         target_a = h3_frames_to_audio_t(target_f)
-        LOGGER.info(
-            f"UC_H3LoopSampler: expanding master latent from {total_f} frames ({total_v} latents) "
-            f"to {target_f} frames ({target_v} latents) to accommodate all {len(cond_list)} chunks."
-        )
-        expanded_v = torch.zeros(
-            [master_v.shape[0], master_v.shape[1], target_v, master_v.shape[3], master_v.shape[4]],
-            dtype=master_v.dtype,
-            device=master_v.device,
-        )
+        LOGGER.info(f"UC_H3LoopSampler: expanding master latent from {total_f} frames ({total_v} latents) to {target_f} frames ({target_v} latents) to accommodate all {len(cond_list)} chunks.")
+        expanded_v = torch.zeros([master_v.shape[0], master_v.shape[1], target_v, master_v.shape[3], master_v.shape[4]], dtype=master_v.dtype, device=master_v.device)
         expanded_v[:, :, :total_v] = master_v
         master_v = expanded_v
         total_v = target_v
         total_f = target_f
 
         if master_a is not None and target_a > total_a:
-            expanded_a = torch.zeros(
-                [master_a.shape[0], master_a.shape[1], master_a.shape[2], target_a],
-                dtype=master_a.dtype,
-                device=master_a.device,
-            )
+            expanded_a = torch.zeros([master_a.shape[0], master_a.shape[1], master_a.shape[2], target_a], dtype=master_a.dtype, device=master_a.device)
             expanded_a[:, :, :, :total_a] = master_a
             master_a = expanded_a
             total_a = target_a
@@ -639,28 +556,16 @@ def start_sampling_loop(
             raise ValueError("UC_H3LoopSampler source_audio requires a joint video/audio latent.")
         master_a, passthrough_audio = prepare_h3_source_audio(source_audio, audio_vae, master_a, total_f)
 
-    total_v, total_a, window_records, _ = plan_h3_schedule(
-        total_frames=total_f,
-        window_frames=chunk_frames,
-        overlap_frames=overlap_frames,
-        segment_lengths=segment_lengths,
-    )
+    total_v, total_a, window_records, _ = plan_h3_schedule(total_frames=total_f, window_frames=chunk_frames, overlap_frames=overlap_frames, segment_lengths=segment_lengths)
     num_chunks = len(window_records)
 
     out_v = master_v.clone()
     out_a = None if master_a is None else master_a.clone()
     in_mask_v, in_mask_a = h3_split_noise_mask(latent)
     if source_audio is not None:
-        in_mask_a = torch.zeros(
-            [master_a.shape[0], 1, master_a.shape[2], master_a.shape[3]],
-            dtype=torch.float32,
-            device=master_a.device,
-        )
+        in_mask_a = torch.zeros([master_a.shape[0], 1, master_a.shape[2], master_a.shape[3]], dtype=torch.float32, device=master_a.device)
 
-    lines = [
-        f"Sampling {num_chunks} chunk(s) over {total_v} latents ({total_f} frames, {total_f / float(H3_FPS):.2f}s), "
-        f"carry mode: {carry_mode}, audio mode: {audio_mode}"
-    ]
+    lines = [f"Sampling {num_chunks} chunk(s) over {total_v} latents ({total_f} frames, {total_f / float(H3_FPS):.2f}s), carry mode: {carry_mode}, audio mode: {audio_mode}"]
 
     for i, w in enumerate(window_records):
         v0, v1 = w["v0"], w["v1"]
@@ -689,20 +594,7 @@ def start_sampling_loop(
                     a1,
                 )
         elif carried_v > 0:
-            chunk_latent["noise_mask"] = build_carry_noise_mask(
-                sub_v,
-                sub_a,
-                carried_v,
-                carried_a,
-                overlap_strength_video,
-                overlap_strength_audio,
-                in_mask_v,
-                in_mask_a,
-                v0,
-                v1,
-                a0,
-                a1,
-            )
+            chunk_latent["noise_mask"] = build_carry_noise_mask(sub_v, sub_a, carried_v, carried_a, overlap_strength_video, overlap_strength_audio, in_mask_v, in_mask_a, v0, v1, a0, a1)
         elif in_mask_v is not None or in_mask_a is not None:
             vm = in_mask_v[:, :, v0:v1].clone() if in_mask_v is not None else None
             am = in_mask_a[:, :, :, a0:a1].clone() if in_mask_a is not None else None
@@ -729,18 +621,7 @@ def start_sampling_loop(
         # Generate unique noise per chunk to prevent repeated motion loops
         c_noise = chunk_noise(noise, i)
 
-        sampled = run_chunk_sampling(
-            c_noise,
-            chunk_g,
-            sampler,
-            sigmas,
-            chunk_latent,
-            start_step=sampling_start_step,
-            end_step=sampling_end_step,
-            phase2_sampler=phase2_sampler,
-            phase2_guider=chunk_g2,
-            phase2_start_step=phase2_start_step,
-        )
+        sampled = run_chunk_sampling(c_noise, chunk_g, sampler, sigmas, chunk_latent, start_step=sampling_start_step, end_step=sampling_end_step, phase2_sampler=phase2_sampler, phase2_guider=chunk_g2, phase2_start_step=phase2_start_step)
 
         res_v, res_a = h3_unpack_av(sampled, f"chunk_{i}_output")
         out_v[:, :, v0:v1] = res_v.to(out_v.dtype)
@@ -839,9 +720,6 @@ def _extract_positive_cond_from_guider(guider: Any) -> list[Any]:
     return out
 
 
-from .video_helpers import _H3SegmentInt, split_h3_video_components_into_segments
-
-
 def _unwrap_scalar_or_indexed(val: Any, index: int) -> Any:
     if isinstance(val, list) and len(val) > 0:
         item = val[min(index, len(val) - 1)]
@@ -851,90 +729,78 @@ def _unwrap_scalar_or_indexed(val: Any, index: int) -> Any:
     return val
 
 
-def sample_minimax_h3_clip_continuation_chain(
-    noise: Any,
-    guider: Any,
-    sampler: Any,
-    sigmas: Any,
-    latent: Any,
-    tail_frames: int | str | Sequence[int | str] = "22",
-    audio_tail_frames: int | Sequence[int] = 24,
-) -> tuple[list[dict[str, Any]], list[int], list[int], dict[str, Any], dict[str, Any]]:
+def _parse_optional_int(val: Any, default: int) -> int:
+    return default if val is None else int(val)
+
+
+def _validate_segment_list_length(items: list[Any], num_segments: int, name: str) -> None:
+    if len(items) not in (1, num_segments):
+        raise ValueError(f"UC_MiniMaxH3ClipContinuationSampler received {len(items)} {name} item(s), expected 1 or {num_segments} to match segment count.")
+
+
+def sample_minimax_h3_clip_continuation_chain(noise: Any, guider: Any, sampler: Any, sigmas: Any, latent: Any, tail_frames: int | str | Sequence[int | str] = "22", audio_tail_frames: int | Sequence[int] = 0) -> tuple[list[dict[str, Any]], list[int], list[int], dict[str, Any], dict[str, Any]]:
     """Sample a list of MiniMax H3 segment guiders and latents in one run, chaining each segment's sampled AV latent tail into the next."""
-    from .model_helpers import apply_minimax_h3_clip_continuation, h3_steps_for_frames
+    from .model_helpers import apply_minimax_h3_clip_continuation, h3_pixel_frames_for_latent_steps, h3_steps_for_frames
 
     noise_val = _unwrap_first_scalar(noise)
     sampler_val = _unwrap_first_scalar(sampler)
     sigmas_val = _unwrap_first_scalar(sigmas)
     guider_list = _unwrap_guider_list(guider)
-    default_tail_f = int(_unwrap_first_scalar(tail_frames) or 22)
-    default_aud_tail_f = int(_unwrap_first_scalar(audio_tail_frames) if audio_tail_frames is not None else 24)
+    raw_default_tail = _unwrap_first_scalar(tail_frames)
+    default_tail_f = _parse_optional_int(raw_default_tail, 22)
+    raw_default_aud = _unwrap_first_scalar(audio_tail_frames)
+    default_aud_tail_f = _parse_optional_int(raw_default_aud, 0)
 
     if not guider_list:
         raise ValueError("UC_MiniMaxH3ClipContinuationSampler requires a 'guider' input (from CFGGuider or BasicGuider).")
 
     cond_list = [_extract_positive_cond_from_guider(g) for g in guider_list]
-    cond_list = [c for c in cond_list if c]
-    latent_list = _unwrap_latent_list(latent)
-    if not cond_list:
+    if any(not c for c in cond_list):
         raise ValueError("UC_MiniMaxH3ClipContinuationSampler guider has no positive conditioning.")
+    latent_list = _unwrap_latent_list(latent)
     if not latent_list:
         raise ValueError("UC_MiniMaxH3ClipContinuationSampler requires at least one latent_image input.")
 
     num_segments = max(len(cond_list), len(guider_list), len(latent_list))
+    _validate_segment_list_length(guider_list, num_segments, "guider")
+    _validate_segment_list_length(cond_list, num_segments, "conditioning")
+    _validate_segment_list_length(latent_list, num_segments, "latent_image")
     sampled_latents: list[dict[str, Any]] = []
     trim_leading_list: list[int] = []
     trim_trailing_list: list[int] = []
 
     for i in range(num_segments):
-        base_guider = guider_list[min(i, len(guider_list) - 1)]
-        seg_cond = cond_list[min(i, len(cond_list) - 1)]
-        raw_lat = latent_list[min(i, len(latent_list) - 1)]
+        base_guider = guider_list[0] if len(guider_list) == 1 else guider_list[i]
+        seg_cond = cond_list[0] if len(cond_list) == 1 else cond_list[i]
+        raw_lat = latent_list[0] if len(latent_list) == 1 else latent_list[i]
         sub_v, sub_a = h3_unpack_av(raw_lat, f"segment_{i}_latent")
         seg_latent = h3_pack_av(raw_lat, sub_v.clone(), None if sub_a is None else sub_a.clone())
 
-        cond_meta = (
-            seg_cond[0][1]
-            if seg_cond and len(seg_cond[0]) > 1 and isinstance(seg_cond[0][1], dict)
-            else {}
-        )
-        indexed_tail_f = int(_unwrap_scalar_or_indexed(tail_frames, i) or default_tail_f)
-        indexed_aud_tail_f = int(
-            _unwrap_scalar_or_indexed(audio_tail_frames, i)
-            if audio_tail_frames is not None
-            else default_aud_tail_f
-        )
+        cond_meta = seg_cond[0][1] if seg_cond and len(seg_cond[0]) > 1 and isinstance(seg_cond[0][1], dict) else {}
+        indexed_tail_f = _parse_optional_int(_unwrap_scalar_or_indexed(tail_frames, i), default_tail_f)
+        indexed_aud_tail_f = _parse_optional_int(_unwrap_scalar_or_indexed(audio_tail_frames, i), default_aud_tail_f)
 
         lat_ov = raw_lat.get("uc_overlap_frames", cond_meta.get("uc_overlap_frames"))
-        seg_tail_frames = int(lat_ov) if lat_ov is not None and int(lat_ov) > 0 else indexed_tail_f
+        seg_tail_frames = int(lat_ov) if lat_ov is not None else indexed_tail_f
         lat_pad = raw_lat.get("uc_padded_frames", cond_meta.get("uc_padded_frames", 0))
-        seg_padded_frames = int(lat_pad or 0)
+        seg_padded_frames = int(lat_pad if lat_pad is not None else 0)
 
         if i == 0:
             existing_trim = int(cond_meta.get("minimax_trim_frames", 0))
             active_cond = seg_cond
             trim_i = existing_trim
+        elif seg_tail_frames <= 0:
+            active_cond = seg_cond
+            trim_i = 0
         else:
             prev_sampled = sampled_latents[i - 1]
-            active_cond, trim_i = apply_minimax_h3_clip_continuation(
-                seg_cond,
-                seg_latent,
-                tail_frames=seg_tail_frames,
-                audio_tail_frames=indexed_aud_tail_f,
-                continuation_latent=prev_sampled,
-            )
+            active_cond, trim_i = apply_minimax_h3_clip_continuation(seg_cond, seg_latent, tail_frames=seg_tail_frames, audio_tail_frames=indexed_aud_tail_f, continuation_latent=prev_sampled)
 
         chunk_g = prepare_chunk_guider(base_guider, active_cond)
         reset_model_caches(chunk_g)
 
         c_noise = chunk_noise(noise_val, i)
-        sampled = run_chunk_sampling(
-            c_noise,
-            chunk_g,
-            sampler_val,
-            sigmas_val,
-            seg_latent,
-        )
+        sampled = run_chunk_sampling(c_noise, chunk_g, sampler_val, sigmas_val, seg_latent)
         sampled_latents.append(sampled)
         trim_leading_list.append(int(trim_i))
         trim_trailing_list.append(seg_padded_frames)
@@ -942,25 +808,33 @@ def sample_minimax_h3_clip_continuation_chain(
     # Assemble combined full-length AV latent by removing the pinned overlap head from segments 1..N-1
     comb_v_parts: list[torch.Tensor] = []
     comb_a_parts: list[torch.Tensor] = []
+    cum_frames = 0
+    curr_cum_a = 0
     for i, (seg_out, trim_f) in enumerate(zip(sampled_latents, trim_leading_list)):
         sv, sa = h3_unpack_av(seg_out, f"sampled_segment_{i}")
+        seg_total_f = h3_pixel_frames_for_latent_steps(int(sv.shape[2]))
         if i == 0 or trim_f <= 0:
             comb_v_parts.append(sv)
+            cum_frames += seg_total_f
             if sa is not None:
                 comb_a_parts.append(sa)
+                curr_cum_a += int(sa.shape[-1])
         else:
-            ov_v = h3_steps_for_frames(trim_f) or 0
-            ov_a = int(round(float(trim_f) / float(H3_FPS) * float(H3_AUDIO_FPS)))
+            ov_v = h3_steps_for_frames(trim_f)
+            if ov_v is None:
+                raise ValueError(f"Segment {i} trim_leading_frames ({trim_f}) is not on the MiniMax H3 latent step grid.")
             comb_v_parts.append(sv[:, :, ov_v:] if ov_v < sv.shape[2] else sv[:, :, :0])
+            kept_f = max(0, seg_total_f - int(trim_f))
+            cum_frames += kept_f
             if sa is not None:
+                target_cum_a = round(float(cum_frames) / float(H3_FPS) * float(H3_AUDIO_FPS))
+                want_a = max(0, min(int(sa.shape[-1]), target_cum_a - curr_cum_a))
+                ov_a = int(sa.shape[-1]) - want_a
                 comb_a_parts.append(sa[..., ov_a:] if ov_a < sa.shape[-1] else sa[..., :0])
+                curr_cum_a += want_a
 
     combined_v = torch.cat(comb_v_parts, dim=2) if len(comb_v_parts) > 1 else comb_v_parts[0].clone()
-    combined_a = (
-        (torch.cat(comb_a_parts, dim=-1) if len(comb_a_parts) > 1 else comb_a_parts[0].clone())
-        if comb_a_parts
-        else None
-    )
+    combined_a = (torch.cat(comb_a_parts, dim=-1) if len(comb_a_parts) > 1 else comb_a_parts[0].clone()) if comb_a_parts else None
     combined_latent = h3_pack_av(sampled_latents[0], combined_v, combined_a)
     last_latent = sampled_latents[-1]
     return sampled_latents, trim_leading_list, trim_trailing_list, combined_latent, last_latent
@@ -968,6 +842,7 @@ def sample_minimax_h3_clip_continuation_chain(
 
 def _generate_noise_like(target: Any, generator: Optional[torch.Generator] = None) -> Any:
     """Generate Gaussian noise matching target tensor or nested tensor shape and device."""
+
     def _draw(t: torch.Tensor) -> torch.Tensor:
         if generator is not None:
             gen_device = getattr(generator, "device", None)
@@ -995,16 +870,7 @@ def _blend_renoise(denoised: Any, noise: Any, sigma: float, s_noise: float = 1.0
 
 
 @torch.no_grad()
-def sample_dmad_renoise(
-    model: Any,
-    x: Any,
-    sigmas: torch.Tensor,
-    extra_args: Optional[dict[str, Any]] = None,
-    callback: Optional[Any] = None,
-    disable: Optional[bool] = None,
-    s_noise: float = 1.0,
-    noise_sampler: Optional[Any] = None,
-) -> Any:
+def sample_dmad_renoise(model: Any, x: Any, sigmas: torch.Tensor, extra_args: Optional[dict[str, Any]] = None, callback: Optional[Any] = None, disable: Optional[bool] = None, s_noise: float = 1.0, noise_sampler: Optional[Any] = None) -> Any:
     """Few-step re-noise sampler for DMAD/DMD2 distilled models (e.g. 4-step MiniMax H3).
 
     At each intermediate step:
@@ -1034,13 +900,7 @@ def sample_dmad_renoise(
         denoised = model(x, sigma * s_in, **extra_args)
 
         if callback is not None:
-            callback({
-                "x": x,
-                "i": i,
-                "sigma": sigma,
-                "sigma_hat": sigma,
-                "denoised": denoised,
-            })
+            callback({"x": x, "i": i, "sigma": sigma, "sigma_hat": sigma, "denoised": denoised})
 
         if float(sigma_next) == 0.0:
             x = denoised
@@ -1056,4 +916,3 @@ def sample_dmad_renoise(
             x = _blend_renoise(denoised, e, float(sigma_next), s_noise=s_noise)
 
     return x
-

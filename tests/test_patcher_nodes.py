@@ -687,6 +687,80 @@ def test_sampling_scope_always_clears_cache_state():
     assert cache.step_counter == 0
 
 
+def test_cache_isolates_and_skips_across_context_windows():
+    cache = _cache(max_steps=2, start=0.0, end=1.0)
+    calls = []
+
+    def original(args):
+        calls.append(args["img"].clone())
+        win = patcher_helpers._extract_window_key(args)
+        delta = 10.0 if (win and win[0] == (0, 36)) else 20.0
+        return {"img": args["img"] + delta}
+
+    win_a = types.SimpleNamespace(index_list=[0, 36])
+    win_b = types.SimpleNamespace(index_list=[25, 61])
+
+    # Step 0 (t = 1000): both windows run and cache their own delta
+    img_a0 = torch.full((1, 8), 1.0)
+    res_a0 = cache(
+        {
+            "img": img_a0,
+            "timestep": torch.tensor([1000.0]),
+            "cache_ranges": ((0, 4),),
+            "block_count": 2,
+            "transformer_options": {"context_window": win_a},
+        },
+        {"original_block": original},
+    )["img"]
+    assert torch.allclose(res_a0, torch.full((1, 8), 11.0))
+
+    img_b0 = torch.full((1, 8), 2.0)
+    res_b0 = cache(
+        {
+            "img": img_b0,
+            "timestep": torch.tensor([1000.0]),
+            "cache_ranges": ((0, 4),),
+            "block_count": 2,
+            "transformer_options": {"context_window": win_b},
+        },
+        {"original_block": original},
+    )["img"]
+    assert torch.allclose(res_b0, torch.full((1, 8), 22.0))
+    assert len(calls) == 2
+
+    # Step 1 (t = 900): both windows skip and reuse their own isolated residual
+    img_a1 = img_a0 + 0.001
+    res_a1 = cache(
+        {
+            "img": img_a1,
+            "timestep": torch.tensor([900.0]),
+            "cache_ranges": ((0, 4),),
+            "block_count": 2,
+            "transformer_options": {"context_window": win_a},
+        },
+        {"original_block": original},
+    )["img"]
+    assert torch.allclose(res_a1, torch.full((1, 8), 11.001), atol=1e-4)
+
+    img_b1 = img_b0 + 0.001
+    res_b1 = cache(
+        {
+            "img": img_b1,
+            "timestep": torch.tensor([900.0]),
+            "cache_ranges": ((0, 4),),
+            "block_count": 2,
+            "transformer_options": {"context_window": win_b},
+        },
+        {"original_block": original},
+    )["img"]
+    assert torch.allclose(res_b1, torch.full((1, 8), 22.001), atol=1e-4)
+
+    # Zero additional calls to original block on step 1 (both skipped!)
+    assert len(calls) == 2
+    assert cache.skip_count == 2
+    assert cache.run_count == 2
+
+
 def test_diffusion_cache_schema_exposes_physical_controls():
     schema = patcher_nodes.UC_MiniMaxH3DiffusionCache.define_schema()
     inputs = {value.id: value for value in schema.inputs}
@@ -2186,3 +2260,76 @@ def test_krea2_edit_patcher_end_to_end():
     ][0]
     outer_wrapper(lambda: None)
     assert patched.object_patches["diffusion_model.txtfusion"].cache is None
+
+
+def test_minimax_h3_context_patcher_schema():
+    schema = patcher_nodes.UC_MiniMaxH3ContextPatcher.define_schema()
+    assert schema.node_id == "UC_MiniMaxH3ContextPatcher"
+    assert schema.display_name == "MiniMax H3 Context Patcher"
+    assert schema.category == "advanced/model/patches"
+    inputs = {inp.id: inp for inp in schema.inputs}
+    assert "model" in inputs
+    assert inputs["window_size"].default == "124 frames (~5.2s - Standard)"
+    assert "124 frames (~5.2s - Standard)" in inputs["window_size"].options
+    assert "Disabled (Full Latent)" in inputs["window_size"].options
+    assert inputs["overlap"].default == "39 frames (~1.6s - Standard)"
+    assert "39 frames (~1.6s - Standard)" in inputs["overlap"].options
+    assert inputs["blend_profile"].default == "pyramid"
+    assert inputs["freenoise"].default is True
+    assert len(schema.outputs) == 1
+    assert schema.outputs[0].id == "model"
+
+
+def test_minimax_h3_context_patcher_option_parsing():
+    assert patcher_helpers.parse_h3_context_frames("124 frames (~5.2s - Standard)", 124) == 124
+    assert patcher_helpers.parse_h3_context_frames("73 frames (~3.0s - Low VRAM)", 124) == 73
+    assert patcher_helpers.parse_h3_context_frames(141, 124) == 141
+    assert patcher_helpers.parse_h3_context_frames(None, 124) == 124
+
+
+def test_minimax_h3_context_patcher_execution_and_grid_snapping():
+    import comfy.context_windows
+
+    class FakePatcher:
+        def __init__(self):
+            self.model_options = {}
+            self.wrappers = {}
+
+        def clone(self):
+            f = FakePatcher()
+            f.model_options = copy.deepcopy(self.model_options)
+            f.wrappers = copy.deepcopy(self.wrappers)
+            return f
+
+        def add_wrapper_with_key(self, wrapper_type, key, wrapper):
+            self.wrappers.setdefault(wrapper_type, {}).setdefault(key, []).append(wrapper)
+
+    base = FakePatcher()
+    out = patcher_nodes.UC_MiniMaxH3ContextPatcher.execute(
+        base,
+        window_size="124 frames (~5.2s - Standard)",
+        overlap="39 frames (~1.6s - Standard)",
+        blend_profile="pyramid",
+        freenoise=True,
+    )
+    patched = out.args[0]
+    assert patched is not base
+    handler = patched.model_options.get("context_handler")
+    assert isinstance(handler, comfy.context_windows.IndexListContextHandler)
+    # 124 frames -> 37 latents; 39 frames -> 12 latents
+    assert handler.context_length == 37
+    assert handler.context_overlap == 12
+    assert handler.freenoise is True
+    assert callable(handler.context_schedule.func)
+    assert callable(handler.fuse_method.func)
+    windows = handler.get_context_windows(None, torch.zeros(1, 24, 72, 16, 16), {})
+    assert len(windows) == 3
+    assert "prepare_sampling" in patched.wrappers
+    assert "sampler_sample" in patched.wrappers
+
+    # Disabled mode leaves model untouched
+    out_disabled = patcher_nodes.UC_MiniMaxH3ContextPatcher.execute(
+        base,
+        window_size="Disabled (Full Latent)",
+    )
+    assert out_disabled.args[0] is base

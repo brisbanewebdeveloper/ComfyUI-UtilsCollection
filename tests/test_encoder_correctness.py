@@ -242,7 +242,7 @@ def test_advanced_visual_encoder_applies_non_default_vae_alignment(monkeypatch):
         vlm_resolution=384,
         image_inputs={"image_1": torch.zeros(1, 101, 205, 3)},
         visual_fusion_config={"visual_fusion_method": "off"},
-        vae_resolution="Original",
+        vae_resolution=0,
         ref_latent_mode="single",
         vae=VAE(),
         vae_dimension_multiple=32,
@@ -666,6 +666,237 @@ def test_minimax_h3_fusion_selector_preserves_legacy_defaults(monkeypatch, legac
     with pytest.raises(ValueError, match="Unsupported MiniMax H3 .*fusion method"):
         node.execute(object(), fusion_method="unknown")
     assert len(calls) == 3
+
+
+def test_minimax_h3_list_batch_execution_and_disabled_fusion(monkeypatch):
+    calls = []
+
+    def mock_execute(*args, **kwargs):
+        prompt = kwargs.get("prompt", args[2] if len(args) > 2 else None)
+        calls.append({"prompt": prompt, "token_fusion": kwargs.get("token_fusion")})
+        return [[torch.zeros(1, 4, 16), {}]], {"samples": torch.zeros(1, 16, 4, 4)}
+
+    monkeypatch.setattr(encoder_nodes, "execute_advanced_minimax_h3_image_to_video", mock_execute)
+    def mock_batch(items, **kwargs):
+        for it in items:
+            mock_execute(**it)
+        return [[[torch.zeros(1, 4, 16), {}]] for _ in items], [{"samples": torch.zeros(1, 16, 4, 4)} for _ in items], [0 for _ in items]
+    monkeypatch.setattr(encoder_nodes, "execute_batch_minimax_h3_image_to_video", mock_batch)
+
+    # 1. Test "off" and "disabled" normalize to token_fusion=False
+    UC_AdvancedMiniMaxH3ImageToVideo.execute(object(), prompt="single", fusion_method="off")
+    assert calls[-1]["token_fusion"] is False
+    UC_AdvancedMiniMaxH3ImageToVideo.execute(object(), prompt="single", fusion_method="disabled")
+    assert calls[-1]["token_fusion"] is False
+
+    # 2. Test ComfyUI list call with batch of 2 prompts and list-wrapped parameters
+    calls.clear()
+    out = UC_AdvancedMiniMaxH3ImageToVideo.execute(
+        clip=[object()],
+        prompt=["prompt_alpha", "prompt_beta"],
+        width=[1344],
+        height=[768],
+        length=[124],
+        fusion_method=["conds_fusion"],
+    )
+    assert len(calls) == 2
+    assert calls[0]["prompt"] == "prompt_alpha"
+    assert calls[1]["prompt"] == "prompt_beta"
+    assert len(out.args[0]) == 2  # list of 2 conditionings
+    assert len(out.args[1]) == 2  # list of 2 latents
+
+
+def test_continuation_encoder_list_batch_execution(monkeypatch):
+    calls = []
+
+    def mock_execute(*args, **kwargs):
+        calls.append(kwargs)
+        return [[torch.zeros(1, 4, 16), {"minimax_trim_frames": 22}]], {"samples": torch.zeros(1, 16, 4, 4)}
+
+    monkeypatch.setattr(encoder_nodes, "execute_advanced_minimax_h3_image_to_video", mock_execute)
+    def mock_batch(items, **kwargs):
+        for it in items:
+            mock_execute(**it)
+        return [[[torch.zeros(1, 4, 16), {}]] for _ in items], [{"samples": torch.zeros(1, 16, 4, 4)} for _ in items], [22 for _ in items]
+    monkeypatch.setattr(encoder_nodes, "execute_batch_minimax_h3_image_to_video", mock_batch)
+
+    out = encoder_nodes.UC_MiniMaxH3ClipContinuationEncoder.execute(
+        clip=[object()],
+        prompt=["scene 1", "scene 2"],
+        width=[1344],
+        fusion_method=["token_fusion"],
+    )
+    assert len(calls) == 2
+    assert calls[0]["token_fusion"] is True
+    assert calls[1]["token_fusion"] is True
+    conds, latents, trim_frames = out.args
+    assert len(conds) == 2
+    assert len(latents) == 2
+    assert trim_frames == [22, 22]
+
+
+def test_ref_media_and_temporal_fusion_list_staged_execution():
+    from utils_collection_encoder_test.helpers import minimax_h3_reference_media_helpers
+
+    events = []
+
+    class RecordingVideoVAE:
+        def encode(self, frames):
+            events.append(("vae", int(frames.shape[0]), round(float(frames.mean()), 4)))
+            t_lat = 2 + max(0, (frames.shape[0] - 5) // 17) * 5
+            return torch.full((1, 24, t_lat, frames.shape[1] // 16, frames.shape[2] // 16), float(frames.mean()))
+
+    class RecordingAudioVAE:
+        audio_sample_rate = 32000
+        downscale_ratio = 800
+
+        def encode(self, samples):
+            events.append(("audio_vae", int(samples.shape[1])))
+            return torch.full((1, 32, 2, max(1, samples.shape[1] // 800)), float(samples.mean()))
+
+    class RecordingClip(_MiniMaxH3TestClip):
+        def encode_from_tokens_scheduled(self, tokens):
+            events.append(("clip", len(tokens["qwen3vl_32b"][0])))
+            return super().encode_from_tokens_scheduled(tokens)
+
+    ref_medias = [
+        UC_MiniMaxH3ReferenceMedia.execute(
+            reference_video_1=torch.full((22, 64, 64, 3), float(idx + 1) * 0.1),
+            reference_video_audio_1={"waveform": torch.full((1, 2, 16000), float(idx + 1) * 0.05), "sample_rate": 32000},
+        ).args[0]
+        for idx in range(3)
+    ]
+    prompts = ["scene one", "scene two", "scene three"]
+
+    clip = RecordingClip()
+    vae = RecordingVideoVAE()
+    audio_vae = RecordingAudioVAE()
+
+    conds, latents = UC_AdvancedMiniMaxH3RefMediaImageToVideo.execute(
+        clip=[clip],
+        vae=[vae],
+        prompt=prompts,
+        width=[64],
+        height=[64],
+        length=[22],
+        reference_media=ref_medias,
+        audio_vae=[audio_vae],
+        enable_caching=["disabled"],
+    ).args
+
+    assert [e[0] for e in events] == [
+        "vae", "vae", "vae",
+        "audio_vae", "audio_vae", "audio_vae",
+        "clip", "clip", "clip",
+    ]
+    assert len(conds) == 3
+    assert len(latents) == 3
+
+    for idx in range(3):
+        single_cond, single_lat = UC_AdvancedMiniMaxH3RefMediaImageToVideo.execute(
+            clip=_MiniMaxH3TestClip(),
+            vae=RecordingVideoVAE(),
+            prompt=prompts[idx],
+            width=64,
+            height=64,
+            length=22,
+            reference_media=ref_medias[idx],
+            audio_vae=RecordingAudioVAE(),
+            enable_caching="disabled",
+        ).args
+        assert torch.equal(conds[idx][0][0], single_cond[0][0])
+        assert conds[idx][0][1]["uc_minimax_h3_vlm_layout"] == single_cond[0][1]["uc_minimax_h3_vlm_layout"]
+        refs = conds[idx][0][1]["minimax_refs"]
+        assert [r["kind"] for r in refs] == ["video_audio"]
+        assert torch.equal(refs[0]["latent"], single_cond[0][1]["minimax_refs"][0]["latent"])
+        assert torch.equal(refs[0]["audio_latent"], single_cond[0][1]["minimax_refs"][0]["audio_latent"])
+        assert latents[idx].keys() == single_lat.keys()
+
+    # RefMedia Temporal Fusion child node: staged list execution across 3 videos
+    events.clear()
+    tf_config = encoder_helpers.build_minimax_h3_media_config(None, video_latent_mode="full video", temporal_density=2)
+    tf_conds, tf_latents = UC_AdvMiniMaxH3RefMediaImageToVideoTemporalFusion.execute(
+        clip=[RecordingClip()],
+        vae=[RecordingVideoVAE()],
+        prompt=prompts,
+        width=[64],
+        height=[64],
+        length=[22],
+        reference_media=ref_medias,
+        audio_vae=[RecordingAudioVAE()],
+        media_config=[tf_config],
+        fusion_method=["conds_fusion"],
+        enable_caching=["disabled"],
+    ).args
+    stage_order = [e[0] for e in events]
+    assert stage_order[:6] == ["vae", "vae", "vae", "audio_vae", "audio_vae", "audio_vae"]
+    assert all(stage == "clip" for stage in stage_order[6:])
+    assert len(stage_order[6:]) == 6  # 3 entries * 2 temporal lanes
+    assert len(tf_conds) == 3
+    assert len(tf_latents) == 3
+
+    # ImageToVideo Temporal Fusion (+ TokenFusion child): staged list execution & unwrapped media_config dict safety
+    events.clear()
+    videos = [torch.full((22, 64, 64, 3), 0.2), torch.full((22, 64, 64, 3), 0.4)]
+    i2v_tf_conds, i2v_tf_latents = encoder_nodes.UC_AdvMiniMaxH3ImageToVideoTemporalFusion.execute(
+        clip=[RecordingClip()],
+        vae=[RecordingVideoVAE()],
+        prompt=["shot a", "shot b"],
+        width=[64],
+        height=[64],
+        length=[22],
+        video=videos,
+        media_config=tf_config,
+        fusion_method=["conds_fusion"],
+        enable_caching=["disabled"],
+    ).args
+    i2v_stages = [e[0] for e in events]
+    assert i2v_stages[:2] == ["vae", "vae"]
+    assert i2v_stages[2:] == ["clip", "clip", "clip", "clip"]
+    assert len(i2v_tf_conds) == 2
+    assert len(i2v_tf_latents) == 2
+
+    # RefMedia prepare_minimax_h3_reference_video OOM temporal chunking fallback on 39-frame (5 + 2*17) video
+    chunk_lengths = []
+
+    class OOMAbove22VAE:
+        def encode(self, frames):
+            if frames.shape[0] > 22:
+                raise torch.OutOfMemoryError("simulated OOM on unchunked reference video")
+            chunk_lengths.append(int(frames.shape[0]))
+            t_lat = 2 + ((frames.shape[0] - 5) // 17) * 5
+            return torch.ones(1, 24, t_lat, frames.shape[1] // 16, frames.shape[2] // 16)
+
+    frames_out, ref_dict = minimax_h3_reference_media_helpers.prepare_minimax_h3_reference_video(
+        torch.zeros(39, 64, 64, 3), OOMAbove22VAE(), 124, encode_reference=True
+    )
+    assert frames_out.shape[0] == 39
+    assert chunk_lengths == [22, 22]
+    assert ref_dict["latent_t"] == 12
+    assert ref_dict["latent"].shape[2] == 12
+
+
+def test_advanced_visual_conditioning_list_batch_execution(monkeypatch):
+    calls = []
+
+    def mock_conds_fusion(*args, **kwargs):
+        calls.append(kwargs)
+        return [[torch.zeros(1, 4, 16), {}]], {"samples": torch.zeros(1, 4, 8, 8)}
+
+    monkeypatch.setattr(encoder_nodes.UC_AdvancedVisualConditioningEncode, "_execute_conds_fusion", classmethod(lambda cls, **kwargs: mock_conds_fusion(**kwargs)))
+
+    out = encoder_nodes.UC_AdvancedVisualConditioningEncode.execute(
+        clip=[object()],
+        prompt=["p1", "p2"],
+        system_prompt=["sys"],
+        vlm_resolution=[384],
+        fusion_method=["off"],
+    )
+    assert len(calls) == 2
+    assert calls[0]["prompt"] == "p1"
+    assert calls[1]["prompt"] == "p2"
+    assert len(out.args[0]) == 2
+    assert len(out.args[1]) == 2
 
 
 def test_visual_fusion_images_schema_and_passthrough():
@@ -1213,6 +1444,10 @@ def test_clip_continuation_audio_requests_audio_vae_lazily():
     }
     assert node.check_lazy_status(continuation_media=media, audio_vae=None) == ["audio_vae"]
     assert node.check_lazy_status(continuation_media=media, audio_vae=object()) == []
+    # Test with is_input_list=True list-wrapped inputs
+    assert node.check_lazy_status(continuation_media=[media], audio_vae=[None]) == ["audio_vae"]
+    assert node.check_lazy_status(continuation_media=[media], audio_vae=[object()]) == []
+    assert node.check_lazy_status(audio=[{"waveform": torch.ones(1, 2, 8), "sample_rate": 32000}], audio_vae=[None]) == ["audio_vae"]
 
 
 def test_minimax_h3_audio_reference_matches_core_contract(monkeypatch):
@@ -4191,4 +4426,52 @@ def test_advanced_visual_conditioning_encode_image_strength_schema_and_metadata(
     bias = meta["context_attention_bias"]
     assert torch.is_tensor(bias)
     assert bias.shape == (1, 5)
+
+
+def test_advanced_visual_conditioning_outputs_latent():
+    schema = encoder_nodes.UC_AdvancedVisualConditioningEncode.define_schema()
+    assert len(schema.outputs) == 2
+    assert schema.outputs[0].display_name == "conditioning"
+    assert schema.outputs[1].display_name == "latent"
+
+    class MockVae:
+        @staticmethod
+        def encode(samples):
+            return {"samples": torch.zeros(1, 4, samples.shape[1] // 8, samples.shape[2] // 8)}
+
+    class DummyClip:
+        @staticmethod
+        def tokenize(prompt, **_kwargs):
+            return {"t5": [[(1, 1.0)]]}
+
+        @staticmethod
+        def encode_from_tokens_scheduled(_tokens):
+            return [[torch.ones(1, 1, 64), {}]]
+
+    # Without VAE, latent is None
+    out_no_vae = encoder_nodes.UC_AdvancedVisualConditioningEncode.execute(
+        clip=DummyClip(),
+        prompt="test",
+        system_prompt="",
+        vlm_resolution=384,
+        image_inputs={},
+    )
+    assert out_no_vae.args[1] is None
+
+    # With VAE and image, latent is returned
+    img = torch.zeros(1, 64, 64, 3)
+    out_with_vae = encoder_nodes.UC_AdvancedVisualConditioningEncode.execute(
+        clip=DummyClip(),
+        prompt="test",
+        system_prompt="",
+        vlm_resolution=384,
+        image_inputs={"image_1": img},
+        ref_latent_mode="single",
+        vae=MockVae(),
+    )
+    latent = out_with_vae.args[1]
+    assert isinstance(latent, dict)
+    assert "samples" in latent
+    assert torch.is_tensor(latent["samples"])
+
 

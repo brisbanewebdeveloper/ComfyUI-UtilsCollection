@@ -222,6 +222,7 @@ the base-resolution conditioning fusion.
 - `UC_OverlayPoseKeypoints`
 - `UC_AnimalPoseEstimator`
 - `UC_DensePoseEstimator`
+- `UC_LoadVideo`
 - `UC_LoadVideoPath`
 - `UC_LoadVideoDirectory`
 - `UC_SaveVideo`
@@ -255,7 +256,7 @@ Additional files: `animalpose_ap10k_256.safetensors` under HF `preprocessors/ani
 
 `UC_YOLODetectorLoader` and `UC_YOLODetect` run converted YOLOv8 and YOLO11 detection and segmentation `.safetensors` models through UEL and ComfyUI model management without requiring external detector packages or unsafe `.pt` pickle loading. `UC_YOLODetectorLoader` outputs `BBOX_DETECTOR` and `SEGM_DETECTOR` objects, while `UC_YOLODetect` processes single images or video frame batches in `batch_size` chunks (including partial tail chunks without padding) with vectorized tensor letterboxing, on-device NMS/mask decoding, and optional cross-chunk `temporal_filter` (`temporal_radius`, `temporal_min_support`, `temporal_match_iou`), outputting `masks` (`MASK`, combined per frame or per detection) and `bboxes` (`BOUNDING_BOX`). Missing checkpoints download on execution from `silveroxides/ComfyUI-UtilsCollection-Models` (`yolo/segm/` for `face_yolov8m-seg_60.safetensors`, `person_yolov8m-seg.safetensors`, `skin_yolov8m-seg_400.safetensors`, and `hair_yolov8n-seg_60.safetensors` into `models/yolo/segm`; `yolo/bbox/` for `face_yolov8m.safetensors`, `hand_yolov8s.safetensors`, and `yolo11x-train28-best.safetensors` into `models/yolo/bbox`).
 
-`UC_DepthAnythingV3Loader` and `UC_DepthAnythingV3` run converted Depth Anything V3 `.safetensors` models (`da3_small.safetensors`, `da3_base.safetensors`, `da3_large.safetensors`, and `da3mono_large.safetensors`) through UEL and ComfyUI model management without external packages (`xformers`, `omegaconf`, `addict`, `evo`, `e3nn`, or `gsplat`). `UC_DepthAnythingV3` processes single images, multi-view sets, or video frame batches in `batch_size` chunks (in `independent` or cross-view `multi_view` mode), returning `depth_image` (`IMAGE`), `depth_mask` (`MASK`), `confidence` (`MASK`), `sky_mask` (`MASK`), and `camera_poses` (`STRING` JSON). Missing checkpoints download on execution from `silveroxides/ComfyUI-UtilsCollection-Models` (`depthanything3/`) into `models/depthanything3`.
+`UC_DepthAnythingV3Loader` and `UC_DepthAnythingV3` run converted Depth Anything V3 `.safetensors` models (`da3_small.safetensors`, `da3_base.safetensors`, `da3_large.safetensors`, and `da3mono_large.safetensors`) through UEL and ComfyUI model management without external packages (`xformers`, `omegaconf`, `addict`, `evo`, `e3nn`, or `gsplat`). `UC_DepthAnythingV3` processes single images, multi-view sets, or video frame batches in `batch_size` chunks (in `independent` or cross-view `multi_view` mode), returning `depth_image` (`IMAGE`), `depth_mask` (`MASK`), `confidence` (`MASK`), `sky_mask` (`MASK`), and `camera_poses` (`STRING` JSON). Normalized depth and disparity outputs support symmetric or independent lower- and upper-tail percentile clipping. Missing checkpoints download on execution from `silveroxides/ComfyUI-UtilsCollection-Models` (`depthanything3/`) into `models/depthanything3`.
 
 For further models, use `MODEL_MIGRATION.md` and the shared `models/migrations.json` manifest/schema rather than inventing a new conversion/loading flow.
 
@@ -297,7 +298,6 @@ The left sidebar stays visible and shows the selected foreground's context actio
 - `UC_RandIntRange`
 - `UC_ColorConvertNode`
 - `UC_SeedCluster`
-- `UC_FromSeedCluster`
 - `UC_ExtractBoundingBox`
 - `UC_AdjustBoundingBox`
 - `UC_Ideogram4BoundingBoxCrop`
@@ -360,12 +360,18 @@ The left sidebar stays visible and shows the selected foreground's context actio
 - `UC_MiniMaxH3Cache`
 - `UC_MiniMaxH3DiffusionCache`
 - `UC_MiniMaxH3SlaAttentionConfig`
+- `UC_MiniMaxH3ContextPatcher`
+- `UC_MiniMaxH3SpatialTilePatcher`
 - `UC_MiniMaxH3PDDAcc`
+- `UC_MiniMaxH3LatentUpscaleLoader`
+- `UC_MiniMaxH3LatentUpscale`
 - `UC_UnifiedAttentionPatcher`
 - `UC_Krea2NAG`
 - `UC_Krea2EditPatcher`
 - `UC_MOSSImageEditPatcher`
 - `UC_MarkdownPreview`
+- `UC_MermaidNote`
+- `UC_MermaidPreview`
 - `UC_BoldFrakturTextStyle`
 - `UC_UnBoldFrakturTextStyle`
 - `UC_WordJoiner`
@@ -376,6 +382,7 @@ The left sidebar stays visible and shows the selected foreground's context actio
 - `UC_TextConcatenateListsAutogrow`
 - `UC_Newline`
 - `UC_LoadTextFilePath`
+- `UC_LoadTextDirectory`
 
 ### MiniMax H3 PDD Acc models
 
@@ -387,6 +394,31 @@ Download the PDD Acc file matching the MiniMax H3 diffusion model:
 Place the downloaded `.safetensors` file in `ComfyUI/models/loras`, or in the
 configured external directory used by ComfyUI's `loras` model category. Restart
 ComfyUI or refresh model files, then select it in `UC_MiniMaxH3PDDAcc`.
+
+### MiniMax H3 latent upscaler and spatial tile patcher
+
+`UC_MiniMaxH3LatentUpscaleLoader` and `UC_MiniMaxH3LatentUpscale` upscale MiniMax H3 video or joint audio-video latents directly in latent space without decoding and re-encoding through the heavy video VAE. Attached audio passes through unchanged. Download `.safetensors` checkpoints from [LBH-123-AI/Minimax_h3_latent_Upscaler](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler):
+
+- [MiniMax H3 2D Latent Upscaler v1 (FP16, recommended)](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler/blob/main/minimax_h3_latent_upscaler_2d_conv_v1/minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors)
+- [MiniMax H3 2D Latent Upscaler v1 (BF16)](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler/blob/main/minimax_h3_latent_upscaler_2d_conv_v1/minimax_h3_latent_upscaler_2d_conv_v1_bf16.safetensors)
+- [MiniMax H3 3D Latent Upscaler v1 (FP16)](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler/blob/main/minimax_h3_latent_upscaler_3d_conv_v1/minimax_h3_latent_upscaler_3d_conv_v1_fp16.safetensors)
+- [MiniMax H3 3D Latent Upscaler v1 (BF16)](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler/blob/main/minimax_h3_latent_upscaler_3d_conv_v1/minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors)
+
+Place the `.safetensors` file in `ComfyUI/models/latent_upscale_models` (or in the configured external directory for `latent_upscale_models`), then select it in `UC_MiniMaxH3LatentUpscaleLoader`. Only `.safetensors` checkpoints are loaded through Unified Efficient Loader; legacy `.pth` files are rejected. The 2D v1 checkpoint is half the size of 3D v1, covers continuous `1.1x` to `4.0x` scales (`scale_by`, `dimensions`, or `megapixels` aligned to 32-pixel steps), and supports `sharpness` levels `1` (most faithful) through `6` (crispest). The 3D v1 checkpoint targets `2x`, `2.25x`, `2.5x`, and `4x` scales and ignores `sharpness`. Loaded models also work with Core's **MiniMax H3 Latent Upscale With Model**, and Core-loaded 3D models work with `UC_MiniMaxH3LatentUpscale`.
+
+For second-pass refinement of upscaled high-resolution clips that exceed single-pass GPU memory, patch the MiniMax H3 model with `UC_MiniMaxH3SpatialTilePatcher` (stackable directly onto `UC_MiniMaxH3ContextPatcher`, `UC_UnifiedAttentionPatcher`, and `UC_MiniMaxH3Cache`) and feed it through `BasicGuider` or `CFGGuider` into standard `SamplerCustomAdvanced` or `UC_MiniMaxH3ClipContinuationSampler`. Evaluating and blending overlapping 2D spatial tiles at every denoising step avoids tile seams, color drift, and custom sampler loops while preserving full reference media and cropping keyframe guides per tile.
+
+Reference wiring (paste directly into ComfyUI `MarkdownNote` / `Note`, or select `minimax_h3_latent_upscale` on `UC_HighResolutionTilingGuide` -> `UC_MarkdownPreview`):
+
+```text
+[Base H3 Latent] ──► UC_MiniMaxH3LatentUpscale ◄── UC_MiniMaxH3LatentUpscaleLoader (2d_conv_v1 / 3d_conv_v1)
+                               │ (upscaled video latent; attached audio unchanged)
+[MiniMax H3 Model] ─► UC_MiniMaxH3ContextPatcher ─► UC_MiniMaxH3SpatialTilePatcher ─► UC_UnifiedAttentionPatcher ─► UC_MiniMaxH3Cache
+                               │
+[BasicScheduler + SplitSigmasDenoise (denoise 0.35–0.50)] + [BasicGuider / CFGGuider] + [Upscaled Latent]
+                               ▼
+     SamplerCustomAdvanced (or UC_MiniMaxH3ClipContinuationSampler) ──► MiniMaxH3VAEDecode
+```
 
 ### Unified Attention Patcher
 
@@ -516,6 +548,7 @@ Connect the MOSS-Image `model` (after `ModelSamplingAuraFlow` with `shift = 5.0`
 - `UC_DMADSchedule`
 - `UC_SigmaRescale`
 - `UC_DiscardPenultimateSigma`
+- `UC_SigmasPreview`
 - `UC_SigmoidOffsetScheduler`
 - `UC_PowerShiftScheduler`
 - `UC_RadianceShiftScheduler`

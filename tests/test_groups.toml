@@ -241,9 +241,9 @@ python_tests = []
 frontend_tests = ["tests/test_load_image_alpha.mjs"]
 
 [groups.markdown_frontend]
-paths = ["web/markdown_preview.js"]
-python_tests = ["tests/test_markdown_preview.py"]
-frontend_tests = []
+paths = ["web/markdown_preview.js", "web/mermaid_canvas.js"]
+python_tests = ["tests/test_markdown_preview.py", "tests/test_primitive_nodes.py"]
+frontend_tests = ["tests/test_mermaid_canvas.mjs"]
 
 [groups.video_preview]
 paths = ["web/video_preview.js"]
@@ -263,4 +263,15 @@ frontend_tests = []
 [groups.whisper]
 paths = ["nodes/model_nodes.py", "helpers/model_helpers.py", "helpers/whisper_timing_helpers.py", "models/whisper.py"]
 python_tests = ["tests/test_whisper.py"]
+frontend_tests = []
+
+[groups.minimax_h3_latent_upscaler]
+paths = [
+  "models/minimax_h3_latent_upscaler.py",
+  "helpers/model_helpers.py",
+  "nodes/model_nodes.py",
+  "helpers/patcher_helpers.py",
+  "nodes/patcher_nodes.py",
+]
+python_tests = ["tests/test_minimax_h3_latent_upscaler.py"]
 frontend_tests = []

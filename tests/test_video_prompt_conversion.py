@@ -211,33 +211,84 @@ def test_video_prompt_conversion_preserves_multiline_and_parentheses():
     assert "\nNo commentary." in result
 
 
-def test_every_style_triplet_is_converted_without_broad_medium_replacement():
-    system_sources = preset_nodes.UC_SystemMessagePresets.get_presets()
-    instruction_sources = preset_nodes.UC_InstructPromptPresets.get_presets()
-    bonus_sources = preset_nodes.UC_BonusPromptPresets.get_presets()
-    shared = set(system_sources) & set(instruction_sources) & set(bonus_sources)
+def test_every_video_preset_is_loaded_natively():
+    sys_presets = preset_nodes.UC_SystemMessageVideoPresets.get_presets()
+    inst_presets = preset_nodes.UC_InstructPromptVideoPresets.get_presets()
+    bonus_presets = preset_nodes.UC_BonusPromptVideoPresets.get_presets()
 
-    node_contracts = (
-        (preset_nodes.UC_SystemMessageVideoPresets, system_sources, "system"),
-        (preset_nodes.UC_InstructPromptVideoPresets, instruction_sources, "instruction"),
-        (preset_nodes.UC_BonusPromptVideoPresets, bonus_sources, "bonus"),
-    )
-    medium_terms = ("painting", "illustration", "drawing", "artwork", "cel")
+    assert len(sys_presets) == 87
+    assert len(inst_presets) == 84
+    assert len(bonus_presets) == 84
 
-    for preset_name in sorted(shared):
-        for node, sources, role in node_contracts:
-            source = sources[preset_name]
-            result = node.execute(preset_name, False).args[0]
+    for name in sys_presets:
+        res = preset_nodes.UC_SystemMessageVideoPresets.execute(name, False).args[0]
+        assert len(res) > 30
+        assert "video" in res.lower()
+        if name not in ("F2_SYSTEM_MESSAGE", "F2_SYSTEM_MESSAGE_UPSAMPLING_I2I", "F2_SYSTEM_MESSAGE_UPSAMPLING_T2I"):
+            assert "video director" in res
+            assert "Use the reference image as the opening frame" not in res
 
-            assert result
-            assert result.endswith(ROLE_GUIDANCE[role])
-            for term in medium_terms:
-                assert result.lower().count(term) >= source.lower().count(term)
-            for pattern in RESIDUAL_IMAGE_EDIT_PATTERNS:
-                assert re.search(pattern, result, re.IGNORECASE) is None
+    for name in inst_presets:
+        res = preset_nodes.UC_InstructPromptVideoPresets.execute(name, False).args[0]
+        assert len(res) > 30
+        assert "Render the video in authentic" in res
+        assert "Maintain spatial continuity" in res
+        assert "Use the reference image as the opening frame" not in res
+        assert "Make sure the subject is in the same position" not in res
+
+    for name in bonus_presets:
+        res = preset_nodes.UC_BonusPromptVideoPresets.execute(name, False).args[0]
+        assert len(res) > 30
+        assert "aesthetic" in res
+        assert "fluid video sequence in the" not in res
+        assert "Make sure" not in res
+        assert "Use the reference image" not in res
+
+    named_checks = {
+        "STYLE_JOJO": "JoJo",
+        "STYLE_GHIBLI": "Studio Ghibli",
+        "STYLE_DRAGON_BALL_Z": "Dragon Ball Z",
+        "STYLE_MINECRAFT": "Minecraft",
+        "STYLE_SKYRIM": "Skyrim",
+        "STYLE_PIXAR": "Pixar",
+        "STYLE_DISNEY": "Disney",
+        "STYLE_SOUTH_PARK": "South Park",
+        "STYLE_BOBS_BURGERS": "Bob's Burgers",
+        "STYLE_RICK_AND_MORTY": "Rick and Morty",
+        "STYLE_MARIO": "Super Mario",
+        "STYLE_POKEMON": "Pokémon",
+        "STYLE_LOL_SPLASH": "League of Legends",
+        "STYLE_DND_ILLUSTRATION": "Dungeons & Dragons",
+        "STYLE_PHOTOGRAPHY_KODACHROME": "Kodachrome",
+        "STYLE_PHOTOGRAPHY_POLAROID": "Polaroid",
+        "STYLE_PS1": "PlayStation",
+        "STYLE_COWBOY_BEBOP": "Cowboy Bebop",
+        "STYLE_SAILOR_MOON": "Sailor Moon",
+        "STYLE_ADVENTURE_TIME": "Adventure Time",
+        "STYLE_GRAVITY_FALLS": "Gravity Falls",
+        "STYLE_GROENING": "Matt Groening",
+        "STYLE_MACFARLANE": "Seth MacFarlane",
+        "STYLE_NICKELODEON": "Nickelodeon",
+        "STYLE_CARTOON_NETWORK": "Cartoon Network",
+        "STYLE_ADULT_SWIM": "Adult Swim",
+        "STYLE_LOONEY_TUNES": "Looney Tunes",
+        "STYLE_SIMS": "The Sims",
+        "STYLE_ZELDA_3D": "The Legend of Zelda",
+        "STYLE_ZELDA_RETRO": "The Legend of Zelda",
+        "STYLE_STEAMPUNK": "steampunk",
+        "STYLE_WATERCOLOR": "watercolor",
+        "STYLE_STAINED_GLASS": "stained glass",
+    }
+    for preset_key, expected_token in named_checks.items():
+        s = preset_nodes.UC_SystemMessageVideoPresets.execute(preset_key, False).args[0]
+        i = preset_nodes.UC_InstructPromptVideoPresets.execute(preset_key, False).args[0]
+        b = preset_nodes.UC_BonusPromptVideoPresets.execute(preset_key, False).args[0]
+        assert expected_token.lower() in s.lower(), f"{expected_token} missing from system preset {preset_key}"
+        assert expected_token.lower() in i.lower(), f"{expected_token} missing from instruct preset {preset_key}"
+        assert expected_token.lower() in b.lower(), f"{expected_token} missing from bonus preset {preset_key}"
 
 
-def test_non_style_system_messages_use_system_conversion():
+def test_non_style_system_messages_load_natively():
     for preset_name in (
         "F2_SYSTEM_MESSAGE",
         "F2_SYSTEM_MESSAGE_UPSAMPLING_I2I",
@@ -246,10 +297,7 @@ def test_non_style_system_messages_use_system_conversion():
         result = preset_nodes.UC_SystemMessageVideoPresets.execute(
             preset_name, False
         ).args[0]
-
         assert result
-        assert result.endswith(helper_functions.VIDEO_PROMPT_SYSTEM_GUIDANCE)
-        assert "image-editing expert" not in result.lower()
 
 
 def test_standalone_video_prompt_node_keeps_role_interface_and_default():
@@ -270,7 +318,7 @@ def test_standalone_video_prompt_node_keeps_role_interface_and_default():
 
 
 def test_video_preset_parentheses_are_escaped_after_conversion(monkeypatch):
-    source = "Source (detail). Keep pose."
+    source = "Source (detail)."
     monkeypatch.setattr(
         preset_nodes.UC_BonusPromptVideoPresets,
         "get_presets",
@@ -280,7 +328,6 @@ def test_video_preset_parentheses_are_escaped_after_conversion(monkeypatch):
     plain = preset_nodes.UC_BonusPromptVideoPresets.execute("TEST", False).args[0]
     escaped = preset_nodes.UC_BonusPromptVideoPresets.execute("TEST", True).args[0]
 
-    assert "Keep pose" not in plain
     assert escaped == plain.replace("(", r"\(").replace(")", r"\)")
 
 
