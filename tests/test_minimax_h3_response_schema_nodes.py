@@ -1,0 +1,959 @@
+import json
+import pathlib
+import sys
+import types
+
+import jsonschema
+import pytest
+
+CUSTOM_NODE_ROOT = pathlib.Path(__file__).parents[1]
+PACKAGE_NAME = "utils_collection_h3_schema_test"
+package = types.ModuleType(PACKAGE_NAME)
+package.__path__ = [str(CUSTOM_NODE_ROOT)]
+sys.modules.setdefault(PACKAGE_NAME, package)
+
+from utils_collection_h3_schema_test import vlm_motion_presets, vlm_presets  # noqa: E402
+from utils_collection_h3_schema_test.helpers import minimax_h3_response_schema_helpers as h3_helpers  # noqa: E402
+from utils_collection_h3_schema_test.helpers import text_helpers, textgen_helpers  # noqa: E402
+from utils_collection_h3_schema_test.nodes import minimax_h3_vlm_nodes, utils_nodes, vlm_nodes  # noqa: E402
+
+
+def test_minimax_h3_vlm_response_schema_presets_contract():
+    node = minimax_h3_vlm_nodes.UC_MiniMaxH3VLMResponseSchemaPresets
+    schema = node.define_schema()
+
+    assert schema.node_id == "UC_MiniMaxH3VLMResponseSchemaPresets"
+    assert schema.category == "advanced/text"
+    assert [inp.id for inp in schema.inputs] == [
+        "preset",
+        "jailbreak",
+        "system_query",
+        "user_query",
+        "downstream_pictures",
+        "downstream_videos",
+        "downstream_audios",
+        "audio_mode",
+        "min_sentences_per_segment",
+        "max_sentences_per_segment",
+        "detected_scene_cuts",
+        "scene_cut_tolerance",
+        "min_segments",
+        "max_segments",
+    ]
+    assert all(getattr(inp, "tooltip", None) for inp in schema.inputs)
+    assert all(getattr(out, "tooltip", None) for out in schema.outputs)
+
+    options = schema.inputs[0].options
+    regular_h3 = sorted(k for k in vlm_presets.system_instructions_vlm if k.startswith("video_timeline_minimax_h3_"))
+    motion_h3 = sorted(k for k in vlm_motion_presets.motion_system_instructions_vlm if k.startswith("video_timeline_minimax_h3_"))
+    assert len(regular_h3) == 19 and len(motion_h3) == 19
+    assert options == regular_h3 + [f"{k} [motion]" for k in motion_h3]
+    assert set(regular_h3) == set(h3_helpers.MINIMAX_H3_PRESET_SPECS)
+
+    # Existing VLM preset nodes and existing MiniMax H3 nodes stay untouched with zero dropdown bloat,
+    # and evaluating parent RETURN_TYPES first must never poison UC_MiniMaxH3VLMResponseSchemaPresets.RETURN_TYPES.
+    assert vlm_nodes.UC_VLMSysInstrAdvPresets.RETURN_TYPES == ["STRING", "GEMINI_RESPONSE_SCHEMA"]
+    assert node.RETURN_TYPES == ["STRING", "GEMINI_RESPONSE_SCHEMA", "MINIMAX_H3_COORDINATOR_CONFIG"]
+    assert vlm_nodes.UC_VLMSysInstrAdvPresets.define_schema().inputs[0].options == sorted(vlm_presets.system_instructions_vlm)
+    assert vlm_nodes.UC_VLMSysInstrAdvMotionPresets.define_schema().inputs[0].options == sorted(vlm_motion_presets.motion_system_instructions_vlm)
+    assert minimax_h3_vlm_nodes.UC_MiniMaxH3VLMSysInstrPresets.define_schema().node_id == "UC_MiniMaxH3VLMSysInstrPresets"
+
+    # Sweep all 38 presets at natural defaults (-1 / preset_default): valid Draft-7 schema, exact envelope & zero invented acoustic sub-objects.
+    regular_schemas = {}
+    for opt in options:
+        instr, pruned, cfg = node.execute(opt, False, "", "", -1, -1, -1, "preset_default").args
+        jsonschema.Draft7Validator.check_schema(pruned)
+        assert "## Structured JSON Output Contract" in instr and "Return ONLY valid JSON matching:" in instr
+        assert "speaker_alias" in instr and "spoken_content" in instr and "delivery_before" in instr and "post_dialogue_note" in instr
+        assert "acoustic_environment" not in pruned["properties"]["audio_channels"]["properties"]
+
+        if not cfg["is_motion"]:
+            regular_schemas[cfg["base_preset"]] = pruned
+        else:
+            assert pruned == regular_schemas[cfg["base_preset"]]
+
+        if cfg["envelope"] == "standalone_4":
+            assert set(pruned["properties"]) == {"timeline", "audio_channels"}
+            assert cfg["compiler"] == "base"
+        elif cfg["envelope"] == "standalone_5":
+            assert set(pruned["properties"]) == {"subjects", "summary", "timeline", "audio_channels"}
+            assert "task_types" not in pruned["properties"]["summary"]["properties"]
+        elif cfg["envelope"] == "any2va_5_or_6":
+            assert "retention_analysis" in pruned["properties"] and "retention_analysis" not in pruned["required"]
+            assert "standalone_media" in pruned["properties"] and "standalone_media" not in pruned["required"]
+            assert "provenance_mode" in pruned["properties"]["subjects"]["items"]["properties"]
+            assert cfg["retention_schema_mode"] == "optional"
+        else:
+            assert "subjects" in pruned["required"] and "summary" in pruned["required"] and "retention_analysis" in pruned["required"]
+            assert "task_types" in pruned["properties"]["summary"]["required"]
+
+    # ANY2VA explicit zero lock vs explicit positive media lock.
+    _, any_zero_schema, any_zero_cfg = node.execute("video_timeline_minimax_h3_scene_image_any2va_system_instruction", False, "", "", 0, 0, 0, "none").args
+    assert any_zero_cfg["retention_schema_mode"] == "omit"
+    assert "retention_analysis" not in any_zero_schema["properties"] and "standalone_media" not in any_zero_schema["properties"]
+    assert any_zero_schema["properties"]["summary"]["properties"]["task_types"]["items"]["enum"] == ["reference generation"]
+
+    _, any_pos_schema, any_pos_cfg = node.execute("video_timeline_minimax_h3_scene_image_any2va_system_instruction", False, "", "", 2, 0, 1, "audio_reuse").args
+    assert any_pos_cfg["retention_schema_mode"] == "require" and "retention_analysis" in any_pos_schema["required"]
+    assert any_pos_cfg["required_task_types"] == ["audio reuse"]
+
+    # FL2VA 1-image vs default 2-image.
+    fl1_instr, fl1_schema, fl1_cfg = node.execute("video_timeline_minimax_h3_fl2va_system_instruction", False, "", "", 1, -1, -1, "preset_default").args
+    assert fl1_cfg["declared_downstream_pictures"] == 1 and fl1_cfg["declared_downstream_videos"] == 0
+    assert fl1_schema["properties"]["summary"]["properties"]["task_types"]["items"]["enum"] == ["keyframe completion"]
+    assert "FL2VA 1-image mode" in fl1_instr
+
+    # Specialized attribute-transfer audio rules override conflicting user audio_mode cleanly.
+    _, na_schema, na_cfg = node.execute("video_timeline_minimax_h3_ref2va_attr_transfer_no_audio", False, "", "", -1, -1, 2, "audio_reuse").args
+    assert na_cfg["declared_downstream_audios"] == 0 and na_cfg["audio_mode"] == "none"
+    assert na_schema["properties"]["audio_channels"]["properties"]["non_diegetic_music"]["enum"] == ["N/A"]
+
+    _, ac_schema, ac_cfg = node.execute("video_timeline_minimax_h3_ref2va_attr_transfer_audio_copy", False, "", "", -1, -1, -1, "preset_default").args
+    assert ac_cfg["audio_mode"] == "audio_reuse" and ac_cfg["required_task_types"] == ["video editing", "reference generation", "audio reuse"]
+    assert "fully_copy" in ac_schema["properties"]["retention_analysis"]["items"]["properties"]["marker"]["enum"]
+
+    _, at_schema, at_cfg = node.execute("video_timeline_minimax_h3_ref2va_attr_transfer_audio_timbre", False, "", "", -1, -1, -1, "preset_default").args
+    assert at_cfg["audio_mode"] == "audio_reference" and at_cfg["required_task_types"] == ["video editing", "reference generation", "audio reference"]
+    assert "fully_copy" not in at_schema["properties"]["retention_analysis"]["items"]["properties"]["marker"]["enum"]
+
+    # Unique tag scopes: reference_alt, mixed, mixed_new, plus multi-audio & paired h3_* query preset framing.
+    _, alt_schema, alt_cfg = node.execute("video_timeline_minimax_h3_reference_alt_system_instruction", False, "", "", -1, -1, -1, "preset_default").args
+    assert alt_schema["properties"]["standalone_media"]["items"]["properties"]["media_type"]["enum"] == ["Audio"]
+    assert alt_schema["properties"]["retention_analysis"]["items"]["properties"]["target_type"]["enum"] == ["Subject", "Video", "Audio"]
+    assert alt_cfg["video_scope"] == "retention_only"
+
+    _, mix_new_schema, mix_new_cfg = node.execute("video_timeline_minimax_h3_mixed_system_instruction_new", False, "", "", -1, -1, -1, "preset_default").args
+    assert mix_new_schema["properties"]["standalone_media"]["items"]["properties"]["media_type"]["enum"] == ["Picture", "Audio"]
+    assert mix_new_cfg["video_scope"] == "retention_only" and mix_new_cfg["separate_audio1_override"] is True
+
+    paired_query = "Output strictly:\n1. subject_definitions:\n2. summary:\n3. retention_analysis:"
+    multi_instr, _, multi_cfg = node.execute("video_timeline_minimax_h3_ref2va_general [motion]", False, paired_query, "6 seconds total.", -1, -1, 3, "preset_default").args
+    assert multi_cfg["declared_downstream_audios"] == 3 and "at most 3 audios (IDs 1..3)" in multi_instr
+    assert multi_instr.index("## Structured JSON Output Contract") < multi_instr.index(paired_query) < multi_instr.index("## Final JSON Field Mapping")
+    assert vlm_motion_presets.motion_system_instructions_vlm["video_timeline_minimax_h3_ref2va_general"] in multi_instr
+
+    # Optional nested visual sentence-array bounds (default flat string, partial min/max, paired, inverted clamp) & detected scene-cut schema modes.
+    flat_instr, flat_schema, flat_cfg = node.execute("video_timeline_minimax_h3_base_system_instruction", False, "", "", -1, -1, -1, "preset_default", 0, 0, "", 0.5).args
+    assert flat_schema["properties"]["timeline"]["items"]["properties"]["visual"]["type"] == "string"
+    assert flat_cfg["visual_sentence_array_mode"] is False and flat_cfg["detected_scene_cuts"] is None
+    assert '"visual":"..."' in flat_instr and "segment count is unrelated to shot count" in flat_instr.lower()
+
+    min_only_instr, min_only_schema, _ = node.execute("video_timeline_minimax_h3_base_system_instruction", False, "", "", -1, -1, -1, "preset_default", 3, 0, "", 0.5).args
+    jsonschema.Draft7Validator.check_schema(min_only_schema)
+    min_vis = min_only_schema["properties"]["timeline"]["items"]["properties"]["visual"]
+    assert min_vis["type"] == "array" and min_vis["minItems"] == 3 and "maxItems" not in min_vis and min_vis["items"]["type"] == "string"
+    assert '"visual":["..."]' in min_only_instr and "at least 3" in min_only_instr
+
+    _, max_only_schema, _ = node.execute("video_timeline_minimax_h3_base_system_instruction", False, "", "", -1, -1, -1, "preset_default", 0, 5, "", 0.5).args
+    jsonschema.Draft7Validator.check_schema(max_only_schema)
+    max_vis = max_only_schema["properties"]["timeline"]["items"]["properties"]["visual"]
+    assert max_vis["type"] == "array" and "minItems" not in max_vis and max_vis["maxItems"] == 5
+
+    clamped_instr, clamped_schema, clamped_cfg = node.execute("video_timeline_minimax_h3_base_system_instruction", False, "", "", -1, -1, -1, "preset_default", 6, 4, "[]", 0.5).args
+    jsonschema.Draft7Validator.check_schema(clamped_schema)
+    clamped_seg_props = clamped_schema["properties"]["timeline"]["items"]["properties"]
+    assert clamped_seg_props["visual"]["minItems"] == 6 and clamped_seg_props["visual"]["maxItems"] == 6
+    assert "is_hard_cut" not in clamped_seg_props and "shot_number" not in clamped_seg_props
+    assert clamped_cfg["detected_scene_cuts"] == [] and '"shot_number"' not in clamped_instr and "zero scene cuts" in clamped_instr.lower()
+
+    cuts_instr, cuts_schema, cuts_cfg = node.execute("video_timeline_minimax_h3_base_system_instruction", False, "", "", -1, -1, -1, "preset_default", 2, 4, "[2.375, 4.5]", 0.5).args
+    jsonschema.Draft7Validator.check_schema(cuts_schema)
+    assert "is_hard_cut" in cuts_schema["properties"]["timeline"]["items"]["properties"]
+    assert cuts_cfg["detected_scene_cuts"] == [2.375, 4.5] and "2.38s, 4.50s" in cuts_instr
+
+    with pytest.raises(ValueError, match="detected_scene_cuts"):
+        node.execute("video_timeline_minimax_h3_base_system_instruction", False, "", "", -1, -1, -1, "preset_default", 0, 0, "not-a-timestamp", 0.5)
+
+    # Optional timeline segment-count bounds (guided via instruction + validated post-VLM; omitted from schema minItems/maxItems to avoid Gemini CFG 400 INVALID_ARGUMENT).
+    assert "minItems" not in flat_schema["properties"]["timeline"] and "maxItems" not in flat_schema["properties"]["timeline"]
+    assert flat_cfg["min_segments"] == 0 and flat_cfg["max_segments"] == 0
+
+    seg_min_instr, seg_min_schema, seg_min_cfg = node.execute("video_timeline_minimax_h3_storyboard_any2va_system_instruction", False, "", "", -1, -1, -1, "preset_default", 0, 0, "", 0.5, 12, 0).args
+    jsonschema.Draft7Validator.check_schema(seg_min_schema)
+    assert "minItems" not in seg_min_schema["properties"]["timeline"] and "maxItems" not in seg_min_schema["properties"]["timeline"]
+    assert seg_min_cfg["min_segments"] == 12 and seg_min_cfg["max_segments"] == 0 and "at least 12" in seg_min_instr
+
+    _, seg_max_schema, seg_max_cfg = node.execute("video_timeline_minimax_h3_storyboard_any2va_system_instruction", False, "", "", -1, -1, -1, "preset_default", 0, 0, "", 0.5, 0, 17).args
+    jsonschema.Draft7Validator.check_schema(seg_max_schema)
+    assert "minItems" not in seg_max_schema["properties"]["timeline"] and "maxItems" not in seg_max_schema["properties"]["timeline"]
+    assert seg_max_cfg["max_segments"] == 17
+
+    seg_clamp_instr, seg_clamp_schema, seg_clamp_cfg = node.execute("video_timeline_minimax_h3_storyboard_any2va_system_instruction", False, "", "", -1, -1, -1, "preset_default", 0, 0, "", 0.5, 17, 10).args
+    jsonschema.Draft7Validator.check_schema(seg_clamp_schema)
+    assert "minItems" not in seg_clamp_schema["properties"]["timeline"] and "maxItems" not in seg_clamp_schema["properties"]["timeline"]
+    assert seg_clamp_cfg["min_segments"] == 17 and seg_clamp_cfg["max_segments"] == 17 and "exactly 17" in seg_clamp_instr
+
+    media_emph_instr, _, _ = node.execute("video_timeline_minimax_h3_storyboard_any2va_system_instruction", False, "Include <Audio 1> if needed.", "16.5 seconds", 1, 0, 0, "none").args
+    assert "Downstream Video Model Media Availability" in media_emph_instr
+    assert "DOES NOT RECEIVE: videos (NO <Video N> tags or definitions); audio tracks (NO <Audio N> tags or <Audio N> definitions anywhere)" in media_emph_instr
+    assert media_emph_instr.index("Downstream Video Model Media Availability") < media_emph_instr.index("Include <Audio 1> if needed.") < media_emph_instr.rindex("Downstream Video Model Media Availability")
+    # Preset Principle 1 stays at the top (no schema header above it), and jailbreak wraps outermost around everything.
+    jb_instr, _, _ = node.execute("video_timeline_minimax_h3_storyboard_any2va_system_instruction", True, "Include <Audio 1> if needed.", "16.5 seconds", 1, 0, 0, "none").args
+    additional = node.get_additional_instructions()
+    jb_prefix = additional["jailbreak_prefix"]
+    jb_suffix = additional["jailbreak_suffix"]
+    preset_body = vlm_presets.system_instructions_vlm["video_timeline_minimax_h3_storyboard_any2va_system_instruction"]
+    assert jb_instr.startswith(jb_prefix) and jb_instr.endswith(jb_suffix)
+    assert jb_instr[len(jb_prefix):].startswith(preset_body[:120])
+    assert jb_instr.index(preset_body) < jb_instr.index("## Structured JSON Output Contract") < jb_instr.index("Include <Audio 1> if needed.") < jb_instr.index("## Final JSON Field Mapping")
+
+
+def test_minimax_h3_json_to_prompt_contract():
+    compiler = utils_nodes.UC_MiniMaxH3JSONToPrompt
+    schema = compiler.define_schema()
+
+    assert schema.node_id == "UC_MiniMaxH3JSONToPrompt"
+    assert schema.category == "advanced/text"
+    assert all(getattr(inp, "tooltip", None) for inp in schema.inputs)
+    assert all(getattr(out, "tooltip", None) for out in schema.outputs)
+
+    coord = minimax_h3_vlm_nodes.UC_MiniMaxH3VLMResponseSchemaPresets
+
+    # A. standalone_4: base (relaxed pronouns + em-dash preserved) & storyboard_t2va (optional Audio + storyboard leak check).
+    _, s4_schema, s4_cfg = coord.execute("video_timeline_minimax_h3_base_system_instruction", False, "", "", -1, -1, -1, "preset_default").args
+    s4_doc = {
+        "timeline": [{
+            "start_seconds": 0.0,
+            "end_seconds": 5.0,
+            "visual": "Wide tracking shot — he carries a lantern across dark reeds under moonlight."
+        }],
+        "audio_channels": {
+            "overall_soundscape": "Night crickets and water ripples.",
+            "non_diegetic_music": "N/A"
+        },
+    }
+    conformed_s4, ok_s4 = textgen_helpers.conform_and_validate_response_schema(json.dumps(s4_doc), s4_schema)
+    assert ok_s4 is True
+    s4_prompt, s4_state, s4_rep_str = compiler.execute(conformed_s4, s4_cfg, "raise_error", 2, 2.5).args
+    s4_rep = json.loads(s4_rep_str)
+    assert s4_prompt == text_helpers.compile_h3_base_prompt(s4_state)
+    assert s4_prompt.startswith("integrated_multimodal_description:\nTimeline:\n")
+    assert "subject_definitions:" not in s4_prompt and "summary:" not in s4_prompt and "retention_analysis:" not in s4_prompt
+    assert "\u2014" in s4_prompt and s4_rep["valid"] is True
+
+    _, sb_schema, sb_cfg = coord.execute("video_timeline_minimax_h3_storyboard_t2va_system_instruction", False, "", "", -1, -1, -1, "preset_default").args
+    sb_doc = {
+        "timeline": [{
+            "start_seconds": 0.0,
+            "end_seconds": 4.0,
+            "visual": "A climber crosses a ridge inside comic strip panel borders."
+        }],
+        "audio_channels": {
+            "overall_soundscape": "<Audio 1> howling alpine wind.",
+            "non_diegetic_music": "N/A"
+        },
+    }
+    _, _, sb_rep_str = compiler.execute(json.dumps(sb_doc), sb_cfg, "raise_error", 2, 2.5).args
+    assert any("Storyboard" in e for e in json.loads(sb_rep_str)["errors"])
+
+    # Segment count & empty visual guard against underspecified or conform-padded stub items.
+    _, _, min_seg_cfg = coord.execute("video_timeline_minimax_h3_base_system_instruction", False, "", "", -1, -1, -1, "preset_default", 0, 0, "", 0.5, 2, 2).args
+    _, _, min_seg_rep_str = compiler.execute(json.dumps(s4_doc), min_seg_cfg, "raise_error", 2, 2.5).args
+    assert any("below min_segments=2" in e for e in json.loads(min_seg_rep_str)["errors"])
+    stub_doc = {
+        "timeline": [
+            {
+                "start_seconds": 0.0,
+                "end_seconds": 2.5,
+                "visual": "Wide shot of a runner on a misty track."
+            },
+            {
+                "start_seconds": 0.0,
+                "end_seconds": 0.0,
+                "visual": ""
+            },
+        ],
+        "audio_channels": {
+            "overall_soundscape": "Soft footsteps.",
+            "non_diegetic_music": "N/A"
+        },
+    }
+    _, stub_state_str, stub_rep_str = compiler.execute(json.dumps(stub_doc), min_seg_cfg, "raise_error", 2, 2.5).args
+    assert json.loads(stub_state_str)["duration"] == 2.5
+    stub_errors = json.loads(stub_rep_str)["errors"]
+    assert any("empty '[VISUAL]:'" in e for e in stub_errors) and any("below min_segments=2" in e for e in stub_errors)
+
+    # Misfiled <Audio 1> inside subjects must be caught by raise_error and dropped cleanly (never turned into "<Subject 3> is is ...") by sanitize_and_warn.
+    _, _, no_aud_cfg = coord.execute("video_timeline_minimax_h3_storyboard_any2va_system_instruction", False, "", "", 1, 0, 0, "none").args
+    misfiled_audio_doc = {
+        "subjects": [
+            {
+                "id": 1,
+                "description": "a woman in a red coat"
+            },
+            {
+                "id": 3,
+                "description": "<Audio 1> is the full soundtrack from the video to be reused."
+            },
+        ],
+        "summary": {
+            "task_types": ["reference generation"],
+            "caption": "<Subject 1> walks down a sunlit street."
+        },
+        "retention_analysis": [
+            {
+                "target_type": "Subject",
+                "target_id": 1,
+                "marker": "fully_preserved",
+                "descriptor": "subject"
+            },
+            {
+                "target_type": "Audio",
+                "target_id": 1,
+                "marker": "fully_copy",
+                "descriptor": "soundtrack"
+            },
+        ],
+        "timeline": [{
+            "start_seconds": 0.0,
+            "end_seconds": 5.0,
+            "visual": "<Subject 1> walks down a sunlit street."
+        }],
+        "audio_channels": {
+            "overall_soundscape": "City street ambience.",
+            "non_diegetic_music": "N/A"
+        },
+    }
+    san_misfiled_prompt, _, _ = compiler.execute(json.dumps(misfiled_audio_doc), no_aud_cfg, "sanitize_and_warn", 2, 2.5).args
+    assert "<Audio 1>" not in san_misfiled_prompt and "<Subject 3>" not in san_misfiled_prompt and "is is" not in san_misfiled_prompt
+
+    # B. standalone_5 (t2va): colon defs, no task tags, no retention, catches multi-subject [SPEECH] and undeclared <Picture 1>.
+    _, t2va_schema, t2va_cfg = coord.execute("video_timeline_minimax_h3_t2va_system_instruction", False, "", "", -1, -1, -1, "preset_default").args
+    t2va_doc = {
+        "subjects": [{
+            "id": 1,
+            "description": "a potter in a linen apron shaping wet clay"
+        }],
+        "summary": {
+            "caption": "<Subject 1> shapes wet clay on a spinning wheel in warm morning light."
+        },
+        "timeline": [{
+            "start_seconds": 0.0,
+            "end_seconds": 5.0,
+            "visual": "<Subject 1> centers the wet clay smoothly on the spinning wheel.",
+            "speech_lines": [{
+                "speaker_alias": "<Subject 1> (S1)",
+                "language": "English",
+                "spoken_content": "Steady now."
+            }],
+        }],
+        "audio_channels": {
+            "overall_soundscape": "Soft hum of the ceramic wheel.",
+            "non_diegetic_music": "N/A"
+        },
+    }
+    conformed_t2va, ok_t2va = textgen_helpers.conform_and_validate_response_schema(json.dumps(t2va_doc), t2va_schema)
+    assert ok_t2va is True
+    t2va_prompt, t2va_state, t2va_rep_str = compiler.execute(conformed_t2va, t2va_cfg, "raise_error", 2, 2.5).args
+    assert t2va_prompt == text_helpers.compile_h3_prompt(t2va_state)
+    assert "<Subject 1>: a potter in a linen apron shaping wet clay" in t2va_prompt
+    assert "summary:\n<Subject 1> shapes wet clay" in t2va_prompt and "[" not in t2va_prompt.split("summary:\n", 1)[1].splitlines()[0]
+    assert "retention_analysis:" not in t2va_prompt and json.loads(t2va_rep_str)["valid"] is True
+
+    # C. ANY2VA Default 5-field mode: omitting retention_analysis & standalone_media yields clean 5-field prompt (zero retention_analysis:).
+    _, any_schema, any_cfg = coord.execute("video_timeline_minimax_h3_scene_image_any2va_system_instruction", False, "", "", -1, -1, -1, "preset_default").args
+    any_default_doc = {
+        "subjects": [{
+            "id": 1,
+            "description": "a watchmaker in a tweed vest adjusting brass gears"
+        }],
+        "summary": {
+            "task_types": ["reference generation"],
+            "caption": "<Subject 1> inspects tiny brass gears beneath a magnifying lamp."
+        },
+        "timeline": [{
+            "start_seconds": 0.0,
+            "end_seconds": 5.0,
+            "visual": "Close-up of <Subject 1> turning a precision screwdriver over open clockwork."
+        }],
+        "audio_channels": {
+            "overall_soundscape": "Crisp mechanical ticking in a quiet workshop.",
+            "non_diegetic_music": "N/A"
+        },
+    }
+    conformed_any_def, ok_any_def = textgen_helpers.conform_and_validate_response_schema(json.dumps(any_default_doc), any_schema)
+    assert ok_any_def is True
+    any_def_prompt, _, any_def_rep = compiler.execute(conformed_any_def, any_cfg, "raise_error", 2, 2.5).args
+    assert "[reference generation]" in any_def_prompt and "retention_analysis:" not in any_def_prompt
+    assert json.loads(any_def_rep)["valid"] is True
+
+    # D. ANY2VA Variant D + A combined: dual-role <Picture 1>, multi-pic turnaround [1, 2], pre-<d> delivery, post-</d> voiceover, echoed prefix stripping, overlap clamping, hard cut [Shot 2].
+    any_var_d_doc = {
+        "subjects": [{
+            "id": 1,
+            "description": "a violinist in a dark wool coat holding a weathered cedar violin",
+            "provenance_mode": "referenced",
+            "provenance_pictures": [1, 2],
+        }],
+        "standalone_media": [
+            {
+                "media_type": "Picture",
+                "id": 1,
+                "declaration": "the fixed first frame anchor at 00.00s."
+            },
+            {
+                "media_type": "Audio",
+                "id": 1,
+                "declaration": "reused as the complete synchronized soundtrack."
+            },
+        ],
+        "summary": {
+            "task_types": ["keyframe completion", "reference generation", "audio reuse"],
+            "caption": "<Subject 1> opens from <Picture 1> and performs across a stone hall."
+        },
+        "retention_analysis": [
+            {
+                "target_type": "Picture",
+                "target_id": 1,
+                "marker": "fully_preserved",
+                "descriptor": "exact opening framing and lighting at 00.00s"
+            },
+            {
+                "target_type": "Subject",
+                "target_id": 1,
+                "marker": "attribute_transfer",
+                "descriptor": "face, coat, and violin from <Picture 1> and <Picture 2>"
+            },
+            {
+                "target_type": "Audio",
+                "target_id": 1,
+                "marker": "fully_copy",
+                "descriptor": "full synchronized hall audio and violin score"
+            },
+        ],
+        "timeline": [
+            {
+                "start_seconds": 2.0,
+                "end_seconds": 5.0,
+                "is_hard_cut": True,
+                "shot_number": 2,
+                "visual": "[VISUAL]: [Shot 2] Close-up as <Subject 1> draws a slow bow stroke across the cedar violin.",
+                "speech_lines": [
+                    {
+                        "speaker_alias": "<Subject 1> (S1)",
+                        "language": "English",
+                        "spoken_content": "(No dialogue)"
+                    },
+                    {
+                        "speaker_alias": "<Subject 1> (S1)",
+                        "language": "English",
+                        "spoken_content": "(sighs)"
+                    },
+                ],
+                "sounds": "[SOUNDS]: Crisp bow rosin friction.",
+            },
+            {
+                "start_seconds": 0.0,
+                "end_seconds": 2.5,
+                "visual": "[Shot 1] Starting directly from <Picture 1>, <Subject 1> lifts the violin beneath tall windows.",
+                "speech_lines": [
+                    {
+                        "speaker_alias": "<Subject 1> (S1)",
+                        "delivery_before": "whispers softly",
+                        "language": "Japanese",
+                        "spoken_content": "<d>[Japanese] Hajimemashou.</d>",
+                        "post_dialogue_note": "while <Subject 1> keeps lips closed."
+                    },
+                    {
+                        "speaker_alias": "<Subject 1> (S1,S2)",
+                        "delivery_before": "sings operatically",
+                        "language": "Italian",
+                        "spoken_content": "Avanti!"
+                    },
+                ],
+            },
+        ],
+        "audio_channels": {
+            "overall_soundscape": "<Audio 1> stone hall ambience and footsteps.",
+            "non_diegetic_music": "<Audio 1> sustained cello and violin score."
+        },
+    }
+    conformed_vd, ok_vd = textgen_helpers.conform_and_validate_response_schema(json.dumps(any_var_d_doc), any_schema)
+    assert ok_vd is True
+    fenced_vd = f"<think>reasoning</think>\n```json\n{conformed_vd}\n```"
+    vd_prompt, vd_state, vd_rep_str = compiler.execute(fenced_vd, any_cfg, "raise_error", 2, 2.5).args
+    vd_rep = json.loads(vd_rep_str)
+    assert vd_prompt == text_helpers.compile_h3_prompt(vd_state)
+    assert vd_rep["valid"] is True
+    assert "<Subject 1> is a violinist in a dark wool coat holding a weathered cedar violin, referenced from <Picture 1> and <Picture 2>." in vd_prompt
+    assert "<Picture 1> is the fixed first frame anchor at 00.00s." in vd_prompt
+    assert "[00.00s-02.50s]:\n[VISUAL]: [Shot 1] Starting directly from <Picture 1>" in vd_prompt
+    assert "[02.50s-05.00s]:\n[VISUAL]: [Shot 2] Close-up as <Subject 1>" in vd_prompt
+    assert "[Shot 2] [Shot 2]" not in vd_prompt and "[VISUAL]: [VISUAL]:" not in vd_prompt
+    assert "[SPEECH]: <Subject 1> (S1) whispers softly <d>[Japanese] Hajimemashou.</d> while <Subject 1> keeps lips closed." in vd_prompt
+    assert "[SPEECH]: <Subject 1> (S1,S2) sings operatically <d>[Italian] Avanti!</d>" in vd_prompt
+    assert "(No dialogue)" not in vd_prompt and "(sighs)" not in vd_prompt
+
+    # E. ANY2VA Variant B (<Audio 1>: reference with (S1)) + Variant E (weakly_referenced) + missing retention check.
+    any_var_be = {
+        "subjects": [{
+            "id": 1,
+            "description": "A pilot in a canvas flight jacket, weakly referenced from <Picture 1>.",
+            "provenance_mode": "weakly_referenced",
+            "provenance_pictures": [1]
+        }],
+        "standalone_media": [{
+            "media_type": "Audio",
+            "id": 1,
+            "declaration": "The vocal-timbre reference for <Subject 1> (S1)."
+        }],
+        "summary": {
+            "task_types": ["reference generation", "audio reference"],
+            "caption": "<Subject 1> checks cockpit switches before takeoff."
+        },
+        "retention_analysis": [
+            {
+                "target_type": "Subject",
+                "target_id": 1,
+                "marker": "weak_reference",
+                "descriptor": "loose jacket silhouette adapted from <Picture 1>"
+            },
+            {
+                "target_type": "Audio",
+                "target_id": 1,
+                "marker": "reference",
+                "descriptor": "warm gravelly voice timbre for <Subject 1> (S1)"
+            },
+        ],
+        "timeline": [{
+            "start_seconds": 0.0,
+            "end_seconds": 4.0,
+            "visual": "<Subject 1> flips brass toggle switches in golden sunset light."
+        }],
+        "audio_channels": {
+            "overall_soundscape": "Soft toggle clicks and cabin air hum.",
+            "non_diegetic_music": "N/A"
+        },
+    }
+    be_prompt, _, be_rep_str = compiler.execute(json.dumps(any_var_be), any_cfg, "raise_error", 2, 2.5).args
+    assert "<Subject 1> is a pilot in a canvas flight jacket, weakly referenced from <Picture 1>." in be_prompt
+    assert be_prompt.count("weakly referenced from <Picture 1>") == 1
+    assert "<Audio 1> is the vocal-timbre reference for <Subject 1> (S1)." in be_prompt
+    assert json.loads(be_rep_str)["valid"] is True
+
+    broken_any = json.loads(json.dumps(any_var_be))
+    broken_any["retention_analysis"] = []
+    _, _, broken_any_rep = compiler.execute(json.dumps(broken_any), any_cfg, "raise_error", 2, 2.5).args
+    assert any("without a 'retention_analysis:' section" in e for e in json.loads(broken_any_rep)["errors"])
+
+    # F. FL2VA 1-image mode rejects hallucinated <Picture 2>.
+    _, _, fl1_cfg = coord.execute("video_timeline_minimax_h3_fl2va_system_instruction", False, "", "", 1, -1, -1, "preset_default").args
+    fl_leak = json.loads(json.dumps(any_var_d_doc))
+    fl_leak["standalone_media"] = [{"media_type": "Picture", "id": 1, "declaration": "the fixed first frame anchor."}]
+    with pytest.raises(ValueError, match=r"<Picture 2>"):
+        compiler.execute(json.dumps(fl_leak), fl1_cfg, "raise_error", 2, 2.5)
+
+    # G. ref2va_attribute_transfer (sparse_allowed): pronouns MUST NOT trigger false validation errors.
+    _, _, sparse_cfg = coord.execute("video_timeline_minimax_h3_ref2va_attribute_transfer", False, "", "", -1, -1, -1, "preset_default").args
+    sparse_doc = {
+        "subjects": [
+            {
+                "id": 1,
+                "description": "An East Asian warrior in chrome armor",
+                "provenance_mode": "referenced",
+                "provenance_videos": [1]
+            },
+            {
+                "id": 2,
+                "description": "A Caucasian courier in a red raincoat, maintaining his visual style from <Picture 1>.",
+                "provenance_mode": "referenced",
+                "provenance_pictures": [1]
+            },
+        ],
+        "summary": {
+            "task_types": ["video editing", "reference generation"],
+            "caption": "The target video is an edited version of <Video 1>. <Subject 1> pursues <Subject 2> down the alley as he checks his watch."
+        },
+        "retention_analysis": [
+            {
+                "target_type": "Subject",
+                "target_id": 1,
+                "marker": "fully_preserved",
+                "descriptor": "chrome endoskeleton kept from <Video 1>"
+            },
+            {
+                "target_type": "Subject",
+                "target_id": 2,
+                "marker": "attribute_transfer",
+                "descriptor": "red raincoat identity from <Picture 1>"
+            },
+            {
+                "target_type": "Video",
+                "target_id": 1,
+                "marker": "partially_preserved",
+                "descriptor": "camera tracking and wet street motion"
+            },
+        ],
+        "timeline": [{
+            "start_seconds": 0.0,
+            "end_seconds": 4.0,
+            "visual": "In grainy 35mm style, [Shot 1] follows <Subject 2> sprinting across wet cobblestones while he shields his face from the rain as <Subject 1> follows."
+        }],
+        "audio_channels": {
+            "overall_soundscape": "Steady rain on cobblestones and quick footsteps.",
+            "non_diegetic_music": "N/A"
+        },
+    }
+    sparse_prompt, _, sparse_rep_str = compiler.execute(json.dumps(sparse_doc), sparse_cfg, "raise_error", 2, 2.5).args
+    assert "<Subject 1> is an East Asian warrior in chrome armor, referenced from <Video 1>." in sparse_prompt
+    assert "<Subject 2> is a Caucasian courier in a red raincoat, maintaining his visual style from <Picture 1>." in sparse_prompt
+    assert sparse_prompt.count("<Picture 1>") == 2  # once in subject_definitions, once in retention_analysis
+    assert sparse_prompt.count("[Shot 1]") == 1
+    assert json.loads(sparse_rep_str)["valid"] is True
+
+    # H. reference_alt (<Video N> retention_only, no <Picture N>: in defs) + mixed (<Audio 1> supplied-separately override & no_timeline <Video N>).
+    _, _, alt_cfg = coord.execute("video_timeline_minimax_h3_reference_alt_system_instruction", False, "", "", -1, -1, -1, "preset_default").args
+    alt_doc = {
+        "subjects": [{
+            "id": 1,
+            "description": "a dancer in cobalt silk"
+        }],
+        "summary": {
+            "task_types": ["reference generation"],
+            "caption": "<Subject 1> spins across a sunlit studio floor."
+        },
+        "retention_analysis": [
+            {
+                "target_type": "Subject",
+                "target_id": 1,
+                "marker": "attribute_transfer",
+                "descriptor": "cobalt silk costume"
+            },
+            {
+                "target_type": "Video",
+                "target_id": 1,
+                "marker": "partially_preserved",
+                "descriptor": "choreography pacing"
+            },
+        ],
+        "timeline": [{
+            "start_seconds": 0.0,
+            "end_seconds": 4.0,
+            "visual": "<Subject 1> completes a crisp turn across warm oak floorboards."
+        }],
+        "audio_channels": {
+            "overall_soundscape": "Soft shoe glides on polished oak.",
+            "non_diegetic_music": "N/A"
+        },
+    }
+    _, _, alt_ok_rep = compiler.execute(json.dumps(alt_doc), alt_cfg, "raise_error", 2, 2.5).args
+    assert json.loads(alt_ok_rep)["valid"] is True
+
+    alt_bad = json.loads(json.dumps(alt_doc))
+    alt_bad["timeline"][0]["visual"] += " Following <Video 1>."
+    _, _, alt_bad_rep = compiler.execute(json.dumps(alt_bad), alt_cfg, "raise_error", 2, 2.5).args
+    assert any("ONLY in retention_analysis" in e for e in json.loads(alt_bad_rep)["errors"])
+
+    _, _, mix_cfg = coord.execute("video_timeline_minimax_h3_mixed_system_instruction", False, "", "", -1, -1, 1, "audio_reuse").args
+    mix_doc = {
+        "subjects": [{
+            "id": 1,
+            "description": "<Subject 1>: a cyclist in yellow jersey",
+            "provenance_mode": "referenced",
+            "provenance_pictures": [1]
+        }],
+        "standalone_media": [{
+            "media_type": "Audio",
+            "id": 1,
+            "declaration": "<Audio 1>: supplied separately as complete soundtrack."
+        }],
+        "summary": {
+            "task_types": ["video editing", "reference generation", "audio reuse"],
+            "caption": "The target video is an edited version of <Video 1>."
+        },
+        "retention_analysis": [
+            {
+                "target_type": "Subject",
+                "target_id": 1,
+                "marker": "attribute_transfer",
+                "descriptor": "yellow jersey from <Picture 1>"
+            },
+            {
+                "target_type": "Video",
+                "target_id": 1,
+                "marker": "partially_preserved",
+                "descriptor": "road motion and framing"
+            },
+            {
+                "target_type": "Audio",
+                "target_id": 1,
+                "marker": "fully_copy",
+                "descriptor": "supplied soundtrack"
+            },
+        ],
+        "timeline": [{
+            "start_seconds": 0.0,
+            "end_seconds": 4.0,
+            "visual": "<Subject 1> pedals steadily uphill through pine trees."
+        }],
+        "audio_channels": {
+            "overall_soundscape": "Supplied by <Audio 1>.",
+            "non_diegetic_music": "No additional music requested."
+        },
+    }
+    mix_ok_prompt, _, mix_ok_rep = compiler.execute(json.dumps(mix_doc), mix_cfg, "raise_error", 2, 2.5).args
+    mix_parsed_rep = json.loads(mix_ok_rep)
+    assert mix_parsed_rep["valid"] is True and mix_parsed_rep["warnings"] == []
+    assert "<Subject 1>: <Subject 1>:" not in mix_ok_prompt and "<Audio 1>: <Audio 1>:" not in mix_ok_prompt
+
+    # I. Multi-audio (<Audio 1> + <Audio 2> valid when downstream_audios=2; escape_parentheses JSON recovered; <Audio 3> & <Picture 0> caught by raise_error / sanitize_and_warn / ignore).
+    _, _, ma_cfg = coord.execute("video_timeline_minimax_h3_ref2va_general", False, "", "", 1, 1, 2, "preset_default").args
+    ma_doc = json.loads(json.dumps(mix_doc))
+    ma_doc["standalone_media"].append({"media_type": "Audio", "id": 2, "declaration": "voice timbre for <Subject 1> (S1)."})
+    ma_doc["retention_analysis"].append({"target_type": "Audio", "target_id": 2, "marker": "reference", "descriptor": "timbre guide"})
+    escaped_parens_json = json.dumps(ma_doc).replace("(", r"\(").replace(")", r"\)")
+    ma_ok_prompt, _, ma_ok_rep = compiler.execute(escaped_parens_json, ma_cfg, "raise_error", 2, 2.5).args
+    assert "<Audio 1>:" in ma_ok_prompt and "<Audio 2>:" in ma_ok_prompt and json.loads(ma_ok_rep)["valid"] is True
+
+    ma_leak = json.loads(json.dumps(ma_doc))
+    ma_leak["timeline"][0]["visual"] += " Echoing <Audio 3> and <Picture 0>."
+    with pytest.raises(ValueError, match=r"<Audio 3>"):
+        compiler.execute(json.dumps(ma_leak), ma_cfg, "raise_error", 2, 2.5)
+
+    san_prompt, _, _ = compiler.execute(json.dumps(ma_leak), ma_cfg, "sanitize_and_warn", 2, 2.5).args
+    assert "<Audio 3>" not in san_prompt and "<Picture 0>" not in san_prompt and "<Audio 2>" in san_prompt
+
+    ign_prompt, _, ign_rep_str = compiler.execute(json.dumps(ma_leak), ma_cfg, "ignore", 2, 2.5).args
+    assert "<Audio 3>" in ign_prompt and any("undeclared downstream media tag" in e for e in json.loads(ign_rep_str)["errors"])
+
+    # J. Nested visual sentence-array compilation + deterministic scene-cut snapping, single-shot suppression, and missed-cut warnings.
+    _, _, single_cut_cfg = coord.execute("video_timeline_minimax_h3_base_system_instruction", False, "", "", -1, -1, -1, "preset_default", 2, 4, "[]", 0.5).args
+    nested_doc = {
+        "timeline": [
+            {
+                "start_seconds": 0.0,
+                "end_seconds": 2.5,
+                "shot_number": 1,
+                "visual": ["[VISUAL]: [Shot 1] Wide shot of the rainy plaza.", "A courier steps onto the wet granite tiles."],
+            },
+            {
+                "start_seconds": 2.5,
+                "end_seconds": 5.0,
+                "is_hard_cut": True,
+                "shot_number": 2,
+                "visual": ["[Shot 2] The courier pivots smoothly toward the archway.", "Lantern light glints across the cobblestones."],
+            },
+        ],
+        "audio_channels": {
+            "overall_soundscape": "Steady rain on granite tiles.",
+            "non_diegetic_music": "N/A",
+        },
+    }
+    single_prompt, _, single_rep = compiler.execute(json.dumps(nested_doc), single_cut_cfg, "raise_error", 2, 2.5).args
+    assert "[VISUAL]: [Shot 1] Wide shot of the rainy plaza. A courier steps onto the wet granite tiles." in single_prompt
+    assert "[VISUAL]: The courier pivots smoothly toward the archway. Lantern light glints across the cobblestones." in single_prompt
+    assert "[Shot 2]" not in single_prompt and json.loads(single_rep)["warnings"] == []
+
+    # Real cut at 2.38s snaps Gemini's 2.50s boundary to 2.38s and forces [Shot 2] even when VLM omits is_hard_cut;
+    # hallucinated cut at 4.00s is suppressed; unmatched real cut at 6.50s emits a warning without corrupting segments.
+    _, _, snap_cfg = coord.execute("video_timeline_minimax_h3_base_system_instruction", False, "", "", -1, -1, -1, "preset_default", 2, 4, "[2.375, 6.5]", 0.5).args
+    snap_doc = {
+        "timeline": [
+            {
+                "start_seconds": 0.0,
+                "end_seconds": 2.5,
+                "visual": ["Opening beat one.", "Opening beat two."]
+            },
+            {
+                "start_seconds": 2.5,
+                "end_seconds": 4.0,
+                "is_hard_cut": False,
+                "visual": ["Post-cut angle one.", "Post-cut angle two."]
+            },
+            {
+                "start_seconds": 4.0,
+                "end_seconds": 5.5,
+                "is_hard_cut": True,
+                "shot_number": 2,
+                "visual": ["Continuous beat one.", "Continuous beat two."]
+            },
+        ],
+        "audio_channels": {
+            "overall_soundscape": "Quiet room tone.",
+            "non_diegetic_music": "N/A"
+        },
+    }
+    snap_prompt, _, snap_rep = compiler.execute(json.dumps(snap_doc), snap_cfg, "raise_error", 2, 2.5).args
+    snap_parsed_rep = json.loads(snap_rep)
+    assert "[00.00s-02.38s]:" in snap_prompt and "[02.38s-04.00s]:" in snap_prompt and "[04.00s-05.50s]:" in snap_prompt
+    assert "[VISUAL]: [Shot 2] Post-cut angle one. Post-cut angle two." in snap_prompt
+    assert "[VISUAL]: Continuous beat one. Continuous beat two." in snap_prompt
+    assert "[Shot 3]" not in snap_prompt
+    assert any("6.50s" in w for w in snap_parsed_rep["warnings"])
+
+
+def test_minimax_h3_timeline_window_splitter_and_encoder_context_config():
+    splitter = minimax_h3_vlm_nodes.UC_MiniMaxH3TimelineWindowSplitter
+    schema = splitter.define_schema()
+    assert schema.node_id == "UC_MiniMaxH3TimelineWindowSplitter"
+    assert schema.display_name == "H3 Timeline Window Splitter"
+    assert all(inp.tooltip for inp in schema.inputs)
+    assert all(out.tooltip for out in schema.outputs)
+
+    detailed_prompt = ("subject_definitions:\n"
+                       "<Subject 1>: Marco, an animated Mediterranean man in a white apron.\n"
+                       "<Subject 2>: Biscotto, a tuxedo cat with green eyes.\n\n"
+                       "summary:\nA comedic kitchen argument.\n\n"
+                       "detailed_description:\nTimeline:\n"
+                       "[00.00s-02.50s]:\n[VISUAL]: [Shot 1] Marco leans over the butcher block facing Biscotto.\n\n"
+                       "[02.50s-05.00s]:\n[VISUAL]: Marco gestures toward the flour bowl.\n"
+                       "[SPEECH]: <Subject 1> (S1) <d>[Italian] Ma che fai?!</d>\n\n"
+                       "[05.00s-07.50s]:\n[VISUAL]: [Shot 2] Biscotto flicks its tail calmly.\n"
+                       "[SOUNDS]: A defiant feline meow.\n\n"
+                       "[07.50s-10.00s]:\n[VISUAL]: Marco throws his hands up in surrender.\n\n"
+                       "overall_soundscape:\nWarm tiled kitchen acoustics.\n\n"
+                       "non_diegetic_music:\nPlayful acoustic guitar.")
+    ctx_cfg = {"enabled": True, "context_length": 124, "context_overlap": 39}
+    win_prompts, win_lengths, win_count, total_frames, preview = splitter.execute(
+        prompt=detailed_prompt,
+        total_length=0,
+        context_length=73,
+        context_overlap=22,
+        mode="context_windows",
+        rezero_timestamps=True,
+        preserve_subject_anchors=True,
+        context_config=ctx_cfg,
+    ).args
+    assert total_frames == 243  # 10.00s -> 240 -> snapped to 17*14 + 5 = 243
+    assert win_count == 3 and len(win_prompts) == 3 and win_lengths == [124, 124, 124]
+    assert "subject_definitions:" in win_prompts[-1] and "overall_soundscape:" in win_prompts[-1]
+    assert "[00.00s-" in win_prompts[-1] and "[Shot 1]" in win_prompts[-1]
+    assert "Marco leans over the butcher block" not in win_prompts[-1]
+    assert "## MiniMax H3 Timeline Split (context_windows)" in preview
+
+    # Integrated multimodal format (no subject_definitions header) preserves opening setting + inline <Subject N> anchors
+    integrated_prompt = ("integrated_multimodal_description:\nTimeline:\n"
+                         "[00.00s-02.50s]:\n[VISUAL]: [Shot 1] A sunlit Scandinavian kitchen with timber windows. "
+                         "<Subject 1>, a bearded Nordic man in a grey wool sweater, stands beside the island facing <Subject 2>, a fluffy ginger tabby cat, on the marble board.\n\n"
+                         "[02.50s-05.00s]:\n[VISUAL]: <Subject 1> points toward the floor.\n\n"
+                         "[05.00s-07.50s]:\n[VISUAL]: [Shot 2] <Subject 2> narrows green eyes next to <Subject 1>.\n\n"
+                         "[07.50s-10.00s]:\n[VISUAL]: <Subject 1> sighs while <Subject 2> curls up.\n\n"
+                         "overall_soundscape:\nScandinavian kitchen ambience.\n\n"
+                         "non_diegetic_music:\nLight pizzicato melody.")
+    int_prompts, int_lengths, int_count, _, _ = splitter.execute(
+        prompt=integrated_prompt,
+        total_length=243,
+        context_length=124,
+        context_overlap=39,
+        mode="clip_continuation",
+        rezero_timestamps=True,
+        preserve_subject_anchors=True,
+    ).args
+    assert int_count >= 2 and len(int_prompts) == len(int_lengths)
+    assert "subject_definitions:" not in int_prompts[-1]
+    assert "A sunlit Scandinavian kitchen with timber windows." in int_prompts[-1]
+    assert "a bearded Nordic man in a grey wool sweater" in int_prompts[-1]
+    assert "a fluffy ginger tabby cat" in int_prompts[-1]
+    assert ",." not in int_prompts[-1]
+
+    # Disabled context_config returns single unsplit window
+    dis_prompts, dis_lengths, dis_count, _, _ = splitter.execute(
+        prompt=detailed_prompt,
+        total_length=243,
+        context_length=73,
+        context_overlap=22,
+        mode="context_windows",
+        context_config={
+            "enabled": False,
+            "context_length": 124,
+            "context_overlap": 39
+        },
+    ).args
+    assert dis_count == 1 and dis_prompts == [detailed_prompt] and dis_lengths == [243]
+
+    # Prose numeric ranges are not misparsed as timeline headers; dense short segments stay strictly increasing on rezero
+    from utils_collection_h3_schema_test.helpers import minimax_h3_timeline_helpers as timeline_helpers
+
+    assert timeline_helpers.parse_h3_timeline_prompt("Timeline:\n1-2 minutes later Marco arrives at the door.") is None
+    dense_prompt = ("Timeline:\n"
+                    "[00.00s-01.00s]:\n[VISUAL]: Beat 1.\n\n"
+                    "[04.95s-05.00s]:\n[VISUAL]: Beat 2.\n\n"
+                    "[04.98s-05.02s]:\n[VISUAL]: Beat 3.\n\n"
+                    "[05.00s-05.05s]:\n[VISUAL]: Beat 4.")
+    dense_prompts, _ = timeline_helpers.slice_h3_timeline_prompt_for_windows(dense_prompt, total_frames=243, context_length=124, context_overlap=39)
+    dense_w0_segs = timeline_helpers.parse_h3_timeline_prompt(dense_prompts[0])["segments"]
+    assert len(dense_w0_segs) >= 3 and all(seg["end_s"] > seg["start_s"] for seg in dense_w0_segs)
+
+    # Explicit tail_frames and trim_trailing_frames reconstruct exact segment windows even from plain ints
+    plain_prompts, plain_lengths, plain_count, plain_total, plain_preview = splitter.execute(
+        prompt=detailed_prompt,
+        total_length=0,
+        context_length=124,
+        context_overlap=5,
+        mode="clip_continuation",
+        segment_lengths=[141, 141, 124],
+        tail_frames="22",
+        trim_trailing_frames=[0, 0, 1],
+    ).args
+    assert plain_count == 3 and plain_lengths == [141, 141, 124] and plain_total == 362 and len(plain_prompts) == 3
+    assert "overlap 22f [tail_frames]" in plain_preview
+    assert "padded 1f [trim_trailing_frames]" in plain_preview
+    # Default (prune_summary_prose=False) preserves full summary prose
+    assert "A comedic kitchen argument." in plain_prompts[0]
+
+    # Summary with [task tags] retains only the bracketed tag when prune_summary_prose=True, and keeps full prose when False
+    tagged_prompt = detailed_prompt.replace("summary:\nA comedic kitchen argument.", "summary:\n[reference generation + audio reuse] Marco argues, then Biscotto jumps on the counter in the finale.")
+    pruned_prompts, _, _, _, _ = splitter.execute(prompt=tagged_prompt, context_length=124, context_overlap=39, prune_summary_prose=True).args
+    kept_prompts, _, _, _, _ = splitter.execute(prompt=tagged_prompt, context_length=124, context_overlap=39, prune_summary_prose=False).args
+    assert "[reference generation + audio reuse]" in pruned_prompts[0]
+    assert "jumps on the counter in the finale" not in pruned_prompts[0]
+    assert "jumps on the counter in the finale" in kept_prompts[0]
+
+    # Single-wire context_config on encoder splits raw item["prompt"], isolates frame-0 continuation to window 0, and preserves V3 subclass outputs
+    from utils_collection_h3_schema_test.helpers import encoder_helpers
+    from utils_collection_h3_schema_test.nodes import encoder_nodes
+
+    encoder_nodes.UC_AdvancedMiniMaxH3ImageToVideo.GET_SCHEMA()
+    assert len(encoder_nodes.UC_MiniMaxH3ClipContinuationEncoder.RETURN_TYPES) == 3
+    assert encoder_nodes.UC_MiniMaxH3ClipContinuationEncoder.RETURN_NAMES[2] == "trim_frames"
+    enc_inputs = {inp.id: inp for inp in encoder_nodes.UC_MiniMaxH3ClipContinuationEncoder.define_schema().inputs}
+    assert "context_config" in enc_inputs and enc_inputs["context_config"].tooltip
+
+    encoded_items = []
+    orig_single = encoder_helpers._minimax_h3_stage3_clip_single
+    orig_entries = encoder_helpers._minimax_h3_text_entries
+    orig_span = encoder_helpers._conditioning_token_span
+    try:
+        encoder_helpers._minimax_h3_text_entries = lambda _clip, txt: [txt]
+        encoder_helpers._conditioning_token_span = lambda entry: len(str(entry))
+
+        def _fake_single(w_item, s1, _cache):
+            encoded_items.append((w_item["prompt"], s1["actual_prompt"], s1.get("continuation_frames"), s1.get("continuation_picture"), w_item.get("continuation_media")))
+            return [[f"emb_{len(encoded_items) - 1}", {"prompt_preview": w_item["prompt"][:40]}]]
+
+        encoder_helpers._minimax_h3_stage3_clip_single = _fake_single
+        stage1 = {"clip": object(), "actual_prompt": f"frame-0 anchor: {detailed_prompt}", "prompt_length": len(detailed_prompt) + 16, "frame_count": 243, "continuation_frames": "tail", "continuation_picture": "pic"}
+        combined = encoder_helpers._minimax_h3_stage3_clip(
+            {
+                "prompt": detailed_prompt,
+                "context_config": ctx_cfg,
+                "continuation_media": "media"
+            },
+            stage1,
+            cache=None,
+        )
+    finally:
+        encoder_helpers._minimax_h3_stage3_clip_single = orig_single
+        encoder_helpers._minimax_h3_text_entries = orig_entries
+        encoder_helpers._conditioning_token_span = orig_span
+
+    assert len(combined) == 3 and len(encoded_items) == 3
+    assert encoded_items[0][0] != encoded_items[2][0] and "Marco leans over the butcher block" not in encoded_items[2][0]
+    assert encoded_items[0][2] == "tail" and encoded_items[0][3] == "pic" and encoded_items[0][4] == "media"
+    assert encoded_items[1][2] is None and encoded_items[1][3] is None and encoded_items[1][4] is None
+    assert encoded_items[2][2] is None and encoded_items[2][3] is None and encoded_items[2][4] is None
+    assert [entry[1]["minimax_context_window_bounds"] for entry in combined] == [(0, 36), (25, 61), (35, 71)]
+    assert [entry[1]["minimax_context_window_index"] for entry in combined] == [0, 1, 2]
+
+    class _SegLen(int):
+        pass
+
+    s0, s1 = _SegLen(141), _SegLen(107)
+    s0._uc_overlap_frames, s0._uc_padded_frames = 0, 0
+    s1._uc_overlap_frames, s1._uc_padded_frames = 22, 15
+    seg_prompts, seg_lengths, seg_count, seg_total, _ = splitter.execute([detailed_prompt], segment_lengths=[[s0, s1]]).args
+    assert seg_lengths == [141, 107] and seg_count == 2 and seg_total == 226 and len(seg_prompts) == 2
+    strict_prompts, _, _, _, _ = splitter.execute([detailed_prompt], segment_lengths=[[s0, s1]], min_segment_overlap_seconds=0.0).args
+    assert "Marco leans over the butcher block" not in strict_prompts[1]
+    sliver_prompts, _, _, _, _ = splitter.execute(["Timeline:\n[00.00s-05.75s]:\n[VISUAL]: Part A.\n\n[05.75s-09.50s]:\n[VISUAL]: Part B."], segment_lengths=[[141, 107]], min_segment_overlap_seconds=0.0).args
+    assert "Part B." in sliver_prompts[0]

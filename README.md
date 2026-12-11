@@ -42,8 +42,10 @@ Native inference uses ComfyUI model management and attention, UEL safetensors lo
 - `UC_MiniMaxH3ClipContinuationTrim`
 - `UC_MiniMaxH3ClipContinuationAccumulate`
 - `UC_H3RefVideoSegments`
+- `UC_UnifiedNoise`
 - `UC_MiniMaxH3BasePromptBuilder`
 - `UC_MiniMaxH3DynamicPromptBuilder`
+- `UC_MiniMaxH3JSONToPrompt`
 - `UC_MiniMaxH3VLMGuide`
 - `UC_MiniMaxH3VLMFrameGuide`
 - `UC_MiniMaxH3MediaConfig`
@@ -84,7 +86,7 @@ Clip Continuation Accumulate searches both the preceding output's ending and the
 
 The console reports cuts and explains unchanged joins. Weak saved context is reported and actual-clip evidence remains usable. Unresolved competing offsets leave both clips unchanged with a warning. Visual scoring uses mean dHash similarity and a 70/30 RGB-motion score; usable audio uses the existing 60/40 visual-audio weighting. Alignment assumes 24 fps without time stretching or dropped-frame repair. Existing matching helpers remain available. Larger search windows increase runtime; synthetic tests do not establish generated-video quality.
 
-H3 Reference Video Components supports indexed extraction: set **Divide into segments** to `N`, then select **Segment index** from `0` through `N-1`. This divides the whole source on a shared 24-fps timeline and overrides manual duration/start controls. Segment boundaries do not drift through repeated H3 rounding. Required output padding holds the segment's last frame and adds silence; the preview reports padding separately. Set the count to `0` for existing manual behavior.
+H3 Reference Video Components supports indexed extraction: set `segment_count` to `N`, then select `segment_index` from `0` through `N-1`. This divides the whole source on a shared 24-fps timeline and overrides manual duration/start controls. Segment boundaries do not drift through repeated H3 rounding. Required output padding holds the segment's last frame and adds silence; the preview reports padding separately. Set the count to `0` for existing manual behavior.
 
 #### MiniMax H3 Ref
 
@@ -113,7 +115,7 @@ Only one projection is used at a time. The control and `obsolete/` files in the 
 
 #### UC_AdvancedMiniMaxH3ImageToVideo: Qwen-only 1024 VLM example
 
-The optional MiniMax H3 Media Configurator controls separate Picture and Video timestamp syntax. Configured Video timestamps map one-to-one to already-selected images; without them, the Video input is a full 24 fps batch using ComfyUI Core H3 sampling, syntax, and native conditioning. `vlm_resolution` controls Picture token detail while `vlm_video_resolution` independently controls Video token detail. Video blocks remain outside Picture fusion. Audio and its MiniMax H3 audio VAE connect directly to each advanced main node and produce a standalone native audio reference plus Qwen Audio label.
+The optional H3 Video Configurator controls separate Picture and Video timestamp syntax. Configured Video timestamps map one-to-one to already-selected images; without them, the Video input is a full 24 fps batch using ComfyUI Core H3 sampling, syntax, and native conditioning. `vlm_resolution` controls Picture token detail while `vlm_video_resolution` independently controls Video token detail. Video blocks remain outside Picture fusion. Audio and its MiniMax H3 audio VAE connect directly to each advanced main node and produce a standalone native audio reference plus Qwen Audio label.
 
 [Workflow JSON](workflows/UC_AdvancedMiniMaxH3ImageToVideo/QwenOnly_8Image_1024VLM_Workflow.json) | [API workflow JSON](workflows/UC_AdvancedMiniMaxH3ImageToVideo/QwenOnly_8Image_1024VLM_API.json) | [Workflow overview](workflows/UC_AdvancedMiniMaxH3ImageToVideo/QwenOnly_8Image_1024VLM_Overview.png) | [Reference images](https://github.com/silveroxides/ComfyUI-UtilsCollection/releases/download/advanced-minimax-h3-qwen-only-assets-v1/UC_AdvancedMiniMaxH3ImageToVideo_QwenOnly_8Image_1024VLM_References.zip) | [Turbo LoRA used](https://huggingface.co/silveroxides/MiniMax-H3_tests/blob/main/minimax_h3_fl2v_lightx2v_v0.1_dareties_v4_step600_comfy_fro.safetensors)
 
@@ -177,6 +179,7 @@ the base-resolution conditioning fusion.
 - `UC_ModifyMask`
 - `UC_SAM31CheckpointLoader`
 - `UC_SAM3Detect`
+- `UC_SAM3SegmentPicker`
 - `UC_YOLODetectorLoader`
 - `UC_YOLODetect`
 - `UC_DepthAnythingV3Loader`
@@ -287,6 +290,8 @@ The left sidebar stays visible and shows the selected foreground's context actio
 - `UC_AdjustedResolutionParameters`
 - `UC_ResolutionSelectorExtended`
 - `UC_VideoResolutionSelector`
+- `UC_H3VideoDuration`
+- `UC_H3Megapixels`
 - `UC_VideoResolutionAndLengthPicker`
 - `UC_ImageScaleAndResolutionPicker`
 - `UC_SwitchInverseNode`
@@ -315,8 +320,11 @@ The left sidebar stays visible and shows the selected foreground's context actio
 - `UC_BonusPromptPresets`
 - `UC_BonusPromptVideoPresets`
 - `UC_EditTargetPresets`
+- `UC_EditTargetVideoPresets`
 - `UC_EditOpPresets`
+- `UC_EditOpVideoPresets`
 - `UC_CameraShotPresets`
+- `UC_CameraShotVideoPresets`
 - `UC_VLMSysInstrPresets`
 - `UC_VLMSysInstrPresetsExperimental`
 - `UC_VLMSysInstrLegacyPresets`
@@ -330,7 +338,19 @@ The left sidebar stays visible and shows the selected foreground's context actio
 - `UC_MiniMaxH3VLMSysInstrPresetsExperimental`
 - `UC_MiniMaxH3VLMSysInstrAdvPresets`
 - `UC_MiniMaxH3VLMSysInstrAdvPresetsExperimental`
+- `UC_MiniMaxH3VLMResponseSchemaPresets`
+- `UC_MiniMaxH3TimelineWindowSplitter`
+
+**H3 VLM Schema Presets** (`UC_MiniMaxH3VLMResponseSchemaPresets`) and **H3 JSON to Prompt** (`UC_MiniMaxH3JSONToPrompt`) provide a dedicated structured-JSON MiniMax H3 prompt pipeline without altering existing VLM preset dropdowns or preset text. `UC_MiniMaxH3VLMResponseSchemaPresets` exposes all 19 standard and 19 motion (`[motion]`) MiniMax H3 presets paired with exact per-preset JSON response schemas (covering 3-field standalone, 5-field standalone, runtime 5-or-6-field `ANY2VA` with dual-role `<Picture 1>` and multi-picture turnaround, FL2VA 1-or-2 keyframe, specialized attribute-transfer, and multi-audio general/alt/mixed reference presets) using natural preset defaults (`-1` / `preset_default`), optional nested visual sentence-count bounds (`min_sentences_per_segment` / `max_sentences_per_segment`), optional detected video scene-cut locking (`detected_scene_cuts` / `scene_cut_tolerance`, directly connectable to `UC_H3RefVideoSegments.scene_cuts_list` or full-video `UC_H3RefVideoSegments.scene_cuts`), optional timeline segment-count bounds (`min_segments` / `max_segments`), and top-and-bottom JSON framing for paired query presets. `UC_MiniMaxH3JSONToPrompt` validates declared Picture, Video, and multi-Audio limits, joins nested visual sentence lists, snaps and corrects shot transitions against detected scene cuts within tolerance, rectifies timestamps, strips echoed channel/shot wrappers, places vocal delivery cues before `<d>` tags, compiles into the exact prompt sections and definition syntax (`:` vs `is`) for the active preset, and outputs the compiled prompt, reusable prompt builder state, and a preset-aware validation report.
+
+**Segmented Reference Video + Full-Video VLM Prompt Wiring** (`UC_H3RefVideoSegments` -> `UC_MiniMaxH3TimelineWindowSplitter` -> `UC_MiniMaxH3ClipContinuationSampler`, also shown as Mode 6 in `workflows/00_MMH3_LongPrompt_AllModes_Overview.json`):
+1. Feed the source video into `UC_H3RefVideoSegments` to produce `frames_list`, `audio_list`, `lengths`, `tail_frames`, and `scene_cuts`.
+2. For a **single full-video Gemini pass**, connect `UC_H3RefVideoSegments.scene_cuts` (the scalar full-video output, not `scene_cuts_list`) to `detected_scene_cuts` on `UC_MiniMaxH3VLMResponseSchemaPresets`, pass the full source video + `system_instruction` + `response_schema` to Gemini, and compile the response with `UC_MiniMaxH3JSONToPrompt`. (Use `scene_cuts_list` + `video_list` instead only when running per-segment VLM calls.)
+3. Connect the compiled full-video `prompt`, `UC_H3RefVideoSegments.lengths` (`segment_lengths`), `UC_H3RefVideoSegments.tail_frames` (`tail_frames`), and `UC_H3RefVideoSegments.trim_trailing_frames` (`trim_trailing_frames`) into `UC_MiniMaxH3TimelineWindowSplitter` (`mode = clip_continuation`), so overlap and trailing padding are explicit (and visible in `preview`) even if `lengths` passes through another node.
+4. Connect `window_prompts`, `lengths`, `width`, `height`, and (when using video/audio reference) `frames_list` and `audio_list` to `UC_MiniMaxH3ClipContinuationEncoder` (leave `context_config` disconnected).
+5. Route `positive` through your guider into `UC_MiniMaxH3ClipContinuationSampler` along with `latent` and `UC_H3RefVideoSegments.tail_frames` (set `audio_tail_frames = -1` if `audio_list` drives each segment externally, or `0` to match `tail_frames`), then decode `combined_latent`.
 - `UC_LegacyPromptPresets`
+- `UC_LegacyPromptVideoPresets`
 - `UC_UnifiedPresets`
 
 ### Loading, text generation, and text utilities
@@ -362,6 +382,7 @@ The left sidebar stays visible and shows the selected foreground's context actio
 - `UC_MiniMaxH3SlaAttentionConfig`
 - `UC_MiniMaxH3ContextPatcher`
 - `UC_MiniMaxH3SpatialTilePatcher`
+- `UC_MiniMaxH3RefTokenPruner`
 - `UC_MiniMaxH3PDDAcc`
 - `UC_MiniMaxH3LatentUpscaleLoader`
 - `UC_MiniMaxH3LatentUpscale`
@@ -383,6 +404,14 @@ The left sidebar stays visible and shows the selected foreground's context actio
 - `UC_Newline`
 - `UC_LoadTextFilePath`
 - `UC_LoadTextDirectory`
+
+### MiniMax H3 reference token pruning
+
+Skip still, unchanged, or plain areas of Full Video references during MiniMax H3 generation to run faster and use less GPU memory while keeping moving subjects and detail.
+
+1. Download the converted reference-pruning LoRA from [silveroxides/MiniMax-H3_tests (codecopsd)](https://huggingface.co/silveroxides/MiniMax-H3_tests/tree/main/codecopsd) and place it in `ComfyUI/models/loras` (or your configured external `loras` folder).
+2. Load it as a LoRA on your MiniMax H3 model using `UC_LoraLoaderModelOnly` or `UC_LoraStackLoaderModelOnly` (both automatically detect and apply it strictly to reference rows).
+3. Add `UC_MiniMaxH3RefTokenPruner` to the model chain. For Full Video references, turn on `ref_token_pruning` (`adaptive`, `fixed_rate`, or `threshold`) on `UC_MiniMaxH3MediaConfig`. For reference images, use the optional advanced `ref_image_pruning` setting (`off`, `prune_latent`, `prune_vlm`, or `prune_both`) directly on `UC_AdvancedMiniMaxH3ImageToVideo` or `UC_AdvancedMiniMaxH3RefMediaImageToVideo`.
 
 ### MiniMax H3 PDD Acc models
 
@@ -428,13 +457,33 @@ backend. Connect its `model` output in place of the original model. The
 
 | Attention mode | Applies to | Optional runtime requirement | Behavior |
 | --- | --- | --- | --- |
+| `ComfyKitchen` | General model attention | ComfyUI Core `comfy_kitchen` (NVIDIA or AMD GPU) | Uses ComfyUI Core's built-in quantized INT8 attention (`comfy_kitchen_int8`), falling back to PyTorch attention when unavailable. |
 | `FlashAttention` | Attention calls without a mask | A compatible package providing `flash_attn` or `flash_attn_interface` | Uses FlashAttention. `allow_compile` permits compilation after the initial run. |
 | `SageAttention` | General model attention | `sageattention`; `sageattn3` or `sageattn3_per_block_mean` additionally need `sageattn3` | Select a Sage kernel from `sage_mode`. `allow_compile` permits compilation after the initial run. |
+| `Sparse / Spark-Attn` | General self-attention (and MiniMax H3 low-VRAM chunked path) | Updated `comfy-kitchen` with Spark-Attn (`PR 367+` CUDA / `PR 368+` AMD ROCm; `PR 392+` for head dims 64/96/256) | Training-free sparse attention that keeps a chosen percentage of detail exact and summarizes the rest. Works without requiring ComfyUI Core PR 17988. |
 | `Sparse / MiniMax H3 SLA` | MiniMax H3 self-attention only | CUDA and Triton | Routes each H3 attention block to selected key blocks while retaining dense attention where sparse routing is unsuitable. |
+| `Sparse / MiniMax H3 Sol` | MiniMax H3 self-attention only | CUDA and Triton | Speeds up MiniMax H3 generation in full precision without low-bit quantization, summarizing skipped regions instead of dropping them. |
+
+`Sparse / Spark-Attn` speeds up long video or image runs on supported CUDA or AMD ROCm GPUs without
+requiring special LoRAs or weights. Keep `keep_percent` around `20.0` as a
+balanced default (higher = closer to full quality, lower = faster). Raise
+`start_percent` or lower `end_percent` to keep early composition or final
+finishing steps at full quality (connect the optional `sigmas` input when using
+manual sigmas, distilled low-step schedules, or partial denoise so those
+percentages align with your exact steps). If your installed `comfy-kitchen` wheel does
+not include Spark-Attn yet, the node stops with a clear update message instead
+of failing with an internal error.
 
 SLA uses its selected `dense_backend` for deliberate dense steps and sparse
 fallbacks. `auto` retains the incoming ComfyUI-selected attention callable. No
 attention package, model checkpoint, or LoRA is downloaded by this node.
+
+`Sparse / MiniMax H3 Sol` speeds up MiniMax H3 generation in full BF16/FP16
+precision via Triton without INT8 quality loss. Keep `start_percent=0.0` and
+`end_percent=1.0` for 2-step or 4-step pi-H3 adapters, or raise `start_percent`
+on longer runs to keep early scene layout at full quality.
+`sink_conditioning="exact_kv_and_rows"` keeps prompt, reference media, and
+generated audio at full quality.
 
 #### SageAttention MiniMax H3 memory option
 
@@ -546,6 +595,7 @@ Connect the MOSS-Image `model` (after `ModelSamplingAuraFlow` with `shift = 5.0`
 - `UC_H3LoopSampler`
 - `UC_SamplerDMADReNoise`
 - `UC_DMADSchedule`
+- `UC_PiFlowScheduler`
 - `UC_SigmaRescale`
 - `UC_DiscardPenultimateSigma`
 - `UC_SigmasPreview`
@@ -563,6 +613,14 @@ scheduler selectors. The Power Shift scheduler was inspired by
 `UC_SigmaRescale` maps an existing schedule to exact start and end sigma
 values without changing its shape or number of steps.
 
+`UC_PiFlowScheduler` builds a shifted few-step schedule with an independently
+scaled final step using the connected model's flow shift. Pick a `Preset`
+(`pi-H3 v1.5 (4-step)`, `pi-H3 v1.5 (2-step)`, `pi-H3 v1 (4-step)`, or
+`pi-H3 v1 (2-step)`) to apply the matching schedule with a single dropdown, or
+select `custom` to expose manual `steps`, `min_raw_t`, `max_raw_t`, and
+`final_step_size_scale` controls. Connect after `MiniMaxH3SigmaShift` when
+overriding the default flow shift.
+
 The dedicated scheduler nodes do not include Core-style denoise controls or
 optional penultimate-sigma controls. Connect `UC_SigmaRescale` after a
 scheduler when setting image-to-image noise levels. Connect
@@ -579,9 +637,13 @@ adjustment.
 - `UC_LogicNOT`
 - `UC_LogicXOR`
 - `UC_MathAdd`
+- `UC_MathAddList`
 - `UC_MathSubtract`
+- `UC_MathSubtractList`
 - `UC_MathMultiply`
+- `UC_MathMultiplyList`
 - `UC_MathDivide`
+- `UC_MathDivideList`
 - `UC_MathPower`
 - `UC_MathFloor`
 - `UC_MathCeil`
@@ -593,7 +655,9 @@ adjustment.
 - `UC_MathCos`
 - `UC_MathTan`
 - `UC_MathMin`
+- `UC_MathMinList`
 - `UC_MathMax`
+- `UC_MathMaxList`
 - `UC_MathClamp`
 - `UC_MathNumberConvert`
 - `UC_StringToNumber`

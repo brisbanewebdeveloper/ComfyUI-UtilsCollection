@@ -1,8 +1,9 @@
 from enum import Enum
+
 from comfy_api.latest import io
 from comfy_extras.nodes_ideogram4 import Ideogram4Scheduler
 
-from ..helpers.scheduler_helpers import BASE_SIGMA_POINTS, discard_penultimate_sigma, dmad_scheduler, parse_float_list, power_shift_scheduler, preview_sigmas, radiance_shift_scheduler, rescale_sigmas, sigma_curve_pchip_scheduler, sigma_curve_scheduler, sigmoid_offset_scheduler
+from ..helpers.scheduler_helpers import BASE_SIGMA_POINTS, PIFLOW_PRESETS, discard_penultimate_sigma, dmad_scheduler, parse_float_list, piflow_scheduler, power_shift_scheduler, preview_sigmas, radiance_shift_scheduler, rescale_sigmas, sigma_curve_pchip_scheduler, sigma_curve_scheduler, sigmoid_offset_scheduler
 
 SIGMA_RESCALE_I2I_RECOMMENDATION = "For I2I, connect Sigma Rescale."
 SIGMA_DISCARD_RECOMMENDATION = "If required, connect Discard Penultimate Sigma."
@@ -18,15 +19,41 @@ class Ideogram4Enum(Enum):
 
 
 IDEOGRAM4_PRESET_CONFIGS = {
-    Ideogram4Enum.QUALITY.value: {"num_steps": 48, "mu": 0.0, "std": 1.5, "preset_id": "V4_QUALITY_48"},
-    Ideogram4Enum.HIGH.value: {"num_steps": 34, "mu": 0.0, "std": 1.6875, "preset_id": "V4_HIGH_34"},
-    Ideogram4Enum.DEFAULT.value: {"num_steps": 20, "mu": 0.0, "std": 1.75, "preset_id": "V4_DEFAULT_20"},
-    Ideogram4Enum.FAST.value: {"num_steps": 16, "mu": 0.25, "std": 1.8375, "preset_id": "V4_FAST_16"},
-    Ideogram4Enum.TURBO.value: {"num_steps": 12, "mu": 0.5, "std": 1.75, "preset_id": "V4_TURBO_12"},
+    Ideogram4Enum.QUALITY.value: {
+        "num_steps": 48,
+        "mu": 0.0,
+        "std": 1.5,
+        "preset_id": "V4_QUALITY_48"
+    },
+    Ideogram4Enum.HIGH.value: {
+        "num_steps": 34,
+        "mu": 0.0,
+        "std": 1.6875,
+        "preset_id": "V4_HIGH_34"
+    },
+    Ideogram4Enum.DEFAULT.value: {
+        "num_steps": 20,
+        "mu": 0.0,
+        "std": 1.75,
+        "preset_id": "V4_DEFAULT_20"
+    },
+    Ideogram4Enum.FAST.value: {
+        "num_steps": 16,
+        "mu": 0.25,
+        "std": 1.8375,
+        "preset_id": "V4_FAST_16"
+    },
+    Ideogram4Enum.TURBO.value: {
+        "num_steps": 12,
+        "mu": 0.5,
+        "std": 1.75,
+        "preset_id": "V4_TURBO_12"
+    },
 }
 
 
 class Ideogram4SchedulerPreset(Ideogram4Scheduler):
+
     @classmethod
     def define_schema(cls) -> io.Schema:
         return io.Schema(
@@ -48,6 +75,7 @@ class Ideogram4SchedulerPreset(Ideogram4Scheduler):
 
 
 class UC_SigmaRescale(io.ComfyNode):
+
     @classmethod
     def define_schema(cls):
         return io.Schema(
@@ -56,7 +84,7 @@ class UC_SigmaRescale(io.ComfyNode):
             category="sampling/custom_sampling/schedulers",
             description=("Rescales a sigma schedule to exact start and end noise levels without changing its shape or step count."),
             inputs=[io.Sigmas.Input("sigmas"), io.Float.Input("start_sigma", default=1.0, min=0.0, max=5000.0, step=0.01, round=False), io.Float.Input("end_sigma", default=0.0, min=0.0, max=5000.0, step=0.01, round=False)],
-            outputs=[io.Sigmas.Output("sigmas", display_name="Sigmas")],
+            outputs=[io.Sigmas.Output("sigmas", display_name="sigmas")],
         )
 
     @classmethod
@@ -65,6 +93,7 @@ class UC_SigmaRescale(io.ComfyNode):
 
 
 class UC_DiscardPenultimateSigma(io.ComfyNode):
+
     @classmethod
     def define_schema(cls):
         return io.Schema(
@@ -73,7 +102,7 @@ class UC_DiscardPenultimateSigma(io.ComfyNode):
             category="sampling/custom_sampling/schedulers",
             description=("Removes the second-to-last sigma while preserving the terminal sigma."),
             inputs=[io.Sigmas.Input("sigmas")],
-            outputs=[io.Sigmas.Output("sigmas", display_name="Sigmas")],
+            outputs=[io.Sigmas.Output("sigmas", display_name="sigmas")],
         )
 
     @classmethod
@@ -82,6 +111,7 @@ class UC_DiscardPenultimateSigma(io.ComfyNode):
 
 
 class UC_SigmoidOffsetScheduler(io.ComfyNode):
+
     @classmethod
     def define_schema(cls):
         return io.Schema(
@@ -111,6 +141,7 @@ class UC_SigmoidOffsetScheduler(io.ComfyNode):
 
 
 class UC_PowerShiftScheduler(io.ComfyNode):
+
     @classmethod
     def define_schema(cls):
         return io.Schema(
@@ -136,6 +167,7 @@ class UC_PowerShiftScheduler(io.ComfyNode):
 
 
 class UC_RadianceShiftScheduler(io.ComfyNode):
+
     @classmethod
     def define_schema(cls):
         return io.Schema(
@@ -161,6 +193,7 @@ class UC_RadianceShiftScheduler(io.ComfyNode):
 
 
 class UC_SigmaCurveFromPointsScheduler(io.ComfyNode):
+
     @classmethod
     def define_schema(cls):
         return io.Schema(
@@ -178,12 +211,13 @@ class UC_SigmaCurveFromPointsScheduler(io.ComfyNode):
         if len(sigma_points) < 2:
             sigma_points = BASE_SIGMA_POINTS
         sigmas = sigma_curve_scheduler(steps, discard_penultimate=False, sigma_points=sigma_points).cpu()
-        return io.NodeOutput(sigmas[-(steps + 1) :])
+        return io.NodeOutput(sigmas[-(steps + 1):])
 
     get_sigmas = execute
 
 
 class UC_SigmaCurvePchipScheduler(io.ComfyNode):
+
     @classmethod
     def define_schema(cls):
         return io.Schema(
@@ -201,12 +235,13 @@ class UC_SigmaCurvePchipScheduler(io.ComfyNode):
         if len(sigma_points) < 2:
             sigma_points = BASE_SIGMA_POINTS
         sigmas = sigma_curve_pchip_scheduler(steps, discard_penultimate=False, sigma_points=sigma_points).cpu()
-        return io.NodeOutput(sigmas[-(steps + 1) :])
+        return io.NodeOutput(sigmas[-(steps + 1):])
 
     get_sigmas = execute
 
 
 class UC_DMADSchedule(io.ComfyNode):
+
     @classmethod
     def define_schema(cls) -> io.Schema:
         return io.Schema(
@@ -215,7 +250,7 @@ class UC_DMADSchedule(io.ComfyNode):
             category="sampling/custom_sampling/schedulers",
             description="Shifted linear sigma schedule for DMAD/DMD2 distilled models (e.g. 4-step MiniMax H3).",
             inputs=[io.Int.Input("steps", default=4, min=1, max=1000, tooltip="Number of model evaluations (4 for DMAD student)."), io.Float.Input("shift", default=12.0, min=0.0, max=100.0, step=0.1, tooltip="Time shift for the sigma schedule (12.0 for H3 video).")],
-            outputs=[io.Sigmas.Output("sigmas", display_name="Sigmas")],
+            outputs=[io.Sigmas.Output("sigmas", display_name="sigmas")],
         )
 
     @classmethod
@@ -226,7 +261,55 @@ class UC_DMADSchedule(io.ComfyNode):
     get_sigmas = execute
 
 
+class UC_PiFlowScheduler(io.ComfyNode):
+
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        preset_options = [io.DynamicCombo.Option(key=name, inputs=[]) for name in PIFLOW_PRESETS]
+        preset_options.append(io.DynamicCombo.Option(
+            key="custom",
+            inputs=[
+                io.Int.Input("steps", default=4, min=1, max=4096, tooltip="Number of generation steps. Typically 2 or 4 for pi-H3 adapters."),
+                io.Float.Input("min_raw_t", default=0.0, min=0.0, max=1.0, step=0.001, tooltip="Lowest step level before the final clean output. Leave at 0.0 (default) for pi-H3."),
+                io.Float.Input("max_raw_t", default=1.0, min=0.0, max=1.0, step=0.001, tooltip="Starting noise level before the model shift is applied. 1.0 matches pi-H3 v1.5; 0.96/0.93 match pi-H3 v1 4-step/2-step."),
+                io.Float.Input("final_step_size_scale", default=0.5, min=0.01, max=10.0, step=0.01, tooltip="Size of the final step to the clean output compared to earlier steps. 0.5 matches pi-H3 v1.5; 0.6 matches pi-H3 v1. Smaller makes the last step gentler."),
+            ],
+        ))
+        return io.Schema(
+            node_id="UC_PiFlowScheduler",
+            display_name="pi-Flow Scheduler",
+            category="sampling/custom_sampling/schedulers",
+            description="Creates a few-step noise schedule for pi-H3 and pi-Flow models with a shorter final step matched to the connected model.",
+            inputs=[
+                io.Model.Input("model", tooltip="Model used to match the schedule to its flow shift. Connect after MiniMaxH3SigmaShift if you changed the default shift."),
+                io.DynamicCombo.Input(
+                    "preset",
+                    options=preset_options,
+                    display_name="preset",
+                    tooltip="Pick the pi-H3 adapter preset matching your model (v1.5 or v1, 2-step or 4-step), or choose custom to set steps, raw range, and final step scale manually.",
+                ),
+            ],
+            outputs=[io.Sigmas.Output("sigmas", display_name="sigmas", tooltip="Noise schedule to connect to SamplerCustomAdvanced.")],
+        )
+
+    @classmethod
+    def execute(cls, model, preset: dict) -> io.NodeOutput:
+        selected = preset.get("preset", "pi-H3 v1.5 (4-step)")
+        sigmas = piflow_scheduler(
+            model.get_model_object("model_sampling"),
+            steps=preset.get("steps", 4),
+            min_raw_t=preset.get("min_raw_t", 0.0),
+            max_raw_t=preset.get("max_raw_t", 1.0),
+            final_step_size_scale=preset.get("final_step_size_scale", 0.5),
+            preset=selected,
+        ).cpu()
+        return io.NodeOutput(sigmas)
+
+    get_sigmas = execute
+
+
 class UC_SigmasPreview(io.ComfyNode):
+
     @classmethod
     def define_schema(cls) -> io.Schema:
         return io.Schema(
@@ -240,7 +323,7 @@ class UC_SigmasPreview(io.ComfyNode):
                 io.Boolean.Input("print_as_list", default=False, tooltip="When true, prints step numbers, sigma values, normalized progress, and step sizes to console."),
                 io.String.Input("line_color", default="blue", tooltip="Color of plotted curve and step points on graph (e.g. 'blue', 'red', '#1f77b4')."),
             ],
-            outputs=[io.Image.Output("image", display_name="Image", tooltip="Plotted sigma curve preview image as a standard image tensor.")],
+            outputs=[io.Image.Output("image", display_name="image", tooltip="Plotted sigma curve preview image as a standard image tensor.")],
         )
 
     @classmethod
@@ -251,4 +334,4 @@ class UC_SigmasPreview(io.ComfyNode):
 
 MIGRATED_SCHEDULER_NODES = [UC_SigmoidOffsetScheduler, UC_PowerShiftScheduler, UC_RadianceShiftScheduler, UC_SigmaCurveFromPointsScheduler, UC_SigmaCurvePchipScheduler]
 
-SCHEDULER_NODES = [Ideogram4SchedulerPreset, UC_SigmaRescale, UC_DiscardPenultimateSigma, UC_DMADSchedule, UC_SigmasPreview, *MIGRATED_SCHEDULER_NODES]
+SCHEDULER_NODES = [Ideogram4SchedulerPreset, UC_SigmaRescale, UC_DiscardPenultimateSigma, UC_DMADSchedule, UC_PiFlowScheduler, UC_SigmasPreview, *MIGRATED_SCHEDULER_NODES]

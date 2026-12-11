@@ -10,10 +10,11 @@ from tqdm import tqdm
 
 from ..helpers.model_helpers import concatenate_audio_list
 from ..helpers.sampling_helpers import H3_OVERLAP_SECONDS_OPTIONS, parse_h3_seconds_option
-from ..helpers.video_helpers import generate_video_preview, is_video_file, list_video_files, normalize_video_path, save_keyframe_optimized_video, split_h3_video_components_into_segments
+from ..helpers.video_helpers import H3_SCENE_CUT_SNAP_OPTIONS, generate_video_preview, is_video_file, list_video_files, normalize_video_path, save_keyframe_optimized_video, split_h3_video_components_into_segments
 
 
 class UC_LoadVideo(io.ComfyNode):
+
     @classmethod
     def define_schema(cls) -> io.Schema:
         input_dir = folder_paths.get_input_directory()
@@ -61,6 +62,7 @@ class UC_LoadVideo(io.ComfyNode):
 
 
 class UC_LoadVideoPath(io.ComfyNode):
+
     @classmethod
     def define_schema(cls) -> io.Schema:
         return io.Schema(
@@ -102,6 +104,7 @@ class UC_LoadVideoPath(io.ComfyNode):
 
 
 class UC_LoadVideoDirectory(io.ComfyNode):
+
     @classmethod
     def define_schema(cls) -> io.Schema:
         return io.Schema(
@@ -124,7 +127,7 @@ class UC_LoadVideoDirectory(io.ComfyNode):
             raise ValueError(f"Invalid video directory: {directory_path}")
         files = list_video_files(normalized_path)
         end_index = int(start_index) + int(load_count)
-        selected = files[int(start_index) : end_index]
+        selected = files[int(start_index):end_index]
         if not selected:
             raise ValueError(f"No videos found in range [{start_index}:{end_index}] in directory: {directory_path}")
         return io.NodeOutput([InputImpl.VideoFromFile(path) for path in selected])
@@ -134,7 +137,7 @@ class UC_LoadVideoDirectory(io.ComfyNode):
         normalized_path = normalize_video_path(directory_path)
         if not normalized_path or not os.path.isdir(normalized_path):
             return ""
-        selected = list_video_files(normalized_path)[int(start_index) : int(start_index) + int(load_count)]
+        selected = list_video_files(normalized_path)[int(start_index):int(start_index) + int(load_count)]
         digest = hashlib.sha256()
         for path in selected:
             stat = os.stat(path)
@@ -150,12 +153,13 @@ class UC_LoadVideoDirectory(io.ComfyNode):
             return f"Invalid video directory: {directory_path}"
         if int(start_index) < 0 or int(load_count) < 1:
             return "Video directory start_index must be >= 0 and load_count must be >= 1"
-        if not list_video_files(normalized_path)[int(start_index) : int(start_index) + int(load_count)]:
+        if not list_video_files(normalized_path)[int(start_index):int(start_index) + int(load_count)]:
             return f"No videos found in requested range: {directory_path}"
         return True
 
 
 class UC_SaveVideo(io.ComfyNode):
+
     @classmethod
     def define_schema(cls) -> io.Schema:
         return io.Schema(
@@ -168,7 +172,7 @@ class UC_SaveVideo(io.ComfyNode):
                 io.Video.Input("video", optional=True, tooltip="Connect a video to save. Either video or images must be connected."),
                 io.Image.Input("images", optional=True, tooltip="Connect image frames to save. Either images or video must be connected."),
                 io.Audio.Input("audio", optional=True, tooltip="Optional sound track to include. If empty and video is connected, keeps the video's existing sound."),
-                io.Float.Input("fps", default=24.0, min=0.01, max=240.0, step=0.01, tooltip="Playback speed in frames per second. Matches input video speed automatically when video is connected."),
+                io.Float.Input("fps", default=24.0, min=0.01, max=240.0, step=0.01, tooltip="Playback speed in frames per second for images. A connected video keeps its own frame rate; this is used only if the video has none."),
                 io.Combo.Input("codec", options=["auto", "h264_nvenc", "hevc_nvenc", "av1_nvenc", "libx264", "libx265", "libsvtav1"], default="auto", tooltip="Compression format. 'auto' uses NVIDIA GPU acceleration when available for fast export, or high-quality CPU encoding otherwise."),
                 io.Int.Input("gop_size", default=100, min=1, max=1000, step=1, tooltip="Maximum spacing between keyframes. Lower values make seeking and scrubbing smoother in video players and editors."),
                 io.Int.Input("b_frames", default=0, min=0, max=16, step=1, tooltip="Extra compression between frames. Keep at 0 for smooth scrubbing and frame-by-frame cutting in video editors; raise to 2-4 for smaller file sizes."),
@@ -181,16 +185,14 @@ class UC_SaveVideo(io.ComfyNode):
             is_output_node=True,
             outputs=[
                 io.Image.Output("images", display_name="IMAGES", tooltip="The raw video frames."),
-                io.String.Output("filepath", display_name="Filepath", tooltip="Full file path to the saved video on your computer."),
+                io.String.Output("filepath", display_name="filepath", tooltip="Full file path to the saved video on your computer."),
                 io.Video.Output("video", display_name="VIDEO", tooltip="The saved video ready to connect to downstream video nodes."),
                 io.Audio.Output("audio", display_name="AUDIO", tooltip="The sound track included in the video."),
             ],
         )
 
     @classmethod
-    def execute(
-        cls, images: torch.Tensor = None, video: Any = None, fps: float = 24.0, codec: str = "auto", gop_size: int = 100, b_frames: int = 0, bitrate_mbps: float = 10.0, crf: float = 19.0, audio: Any = None, filename_prefix: str = "video/%date:yyyy-MM-dd%/vid_%date:yyyy-MM-dd%_default", save_workflow_image: bool = True
-    ) -> io.NodeOutput:
+    def execute(cls, images: torch.Tensor = None, video: Any = None, fps: float = 24.0, codec: str = "auto", gop_size: int = 100, b_frames: int = 0, bitrate_mbps: float = 10.0, crf: float = 19.0, audio: Any = None, filename_prefix: str = "video/%date:yyyy-MM-dd%/vid_%date:yyyy-MM-dd%_default", save_workflow_image: bool = True) -> io.NodeOutput:
         actual_images = images
         actual_audio = audio
         actual_fps = fps
@@ -202,19 +204,18 @@ class UC_SaveVideo(io.ComfyNode):
             actual_images = comps.images
             if actual_audio is None:
                 actual_audio = comps.audio
-            if fps == 24.0 and getattr(comps, "frame_rate", None):
+            if getattr(comps, "frame_rate", None):
                 actual_fps = float(comps.frame_rate)
 
         prompt = cls.hidden.prompt if cls.hidden is not None else None
         extra_pnginfo = cls.hidden.extra_pnginfo if cls.hidden is not None else None
-        output_path, file, subfolder = save_keyframe_optimized_video(
-            images=actual_images, fps=actual_fps, codec=codec, gop_size=gop_size, b_frames=b_frames, bitrate_mbps=bitrate_mbps, crf=crf, audio=actual_audio, filename_prefix=filename_prefix, prompt=prompt, extra_pnginfo=extra_pnginfo, save_workflow_image=save_workflow_image
-        )
+        output_path, file, subfolder = save_keyframe_optimized_video(images=actual_images, fps=actual_fps, codec=codec, gop_size=gop_size, b_frames=b_frames, bitrate_mbps=bitrate_mbps, crf=crf, audio=actual_audio, filename_prefix=filename_prefix, prompt=prompt, extra_pnginfo=extra_pnginfo, save_workflow_image=save_workflow_image)
         video_obj = InputImpl.VideoFromFile(output_path)
         return io.NodeOutput(actual_images, output_path, video_obj, actual_audio, ui=ui.PreviewVideo([ui.SavedResult(file, subfolder, io.FolderType.output)]))
 
 
 class UC_ConcatenateVideoList(io.ComfyNode):
+
     @classmethod
     def define_schema(cls) -> io.Schema:
         return io.Schema(
@@ -303,12 +304,34 @@ class UC_H3RefVideoSegments(io.ComfyNode):
                 io.Float.Input("megapixels", default=0.5, min=0.0, max=4.0, step=0.0125, tooltip="Target frame size. Set to 0.0 to preserve the original aspect ratio without cropping (capped at 1.0 MP). Positive values scale and center-crop frames to the nearest standard aspect ratio."),
                 io.Float.Input("duration_seconds", default=0.0, min=0.0, step=0.70833, tooltip="Segment duration in seconds when segment_count is 0. 0.0 uses default 5.17s (124-frame) H3 segment chunks. Positive values step by 17 frames (~0.708s) on the H3 5+17k grid."),
                 io.Float.Input("start_at_timestamp", default=0.0, min=0.0, step=0.1, tooltip="Seconds to skip at the start of the source video before slicing segments."),
-                io.Int.Input("segment_count", display_name="Divide into segments (0 = manual)", default=0, min=0, step=1, optional=True, tooltip="Positive count divides the source into that many sequential H3-sized segments. 0 uses duration_seconds and start_at_timestamp."),
+                io.Int.Input("segment_count", display_name="segment_count", default=0, min=0, step=1, optional=True, tooltip="Positive count divides the source into that many sequential H3-sized segments. 0 = manual (uses duration_seconds and start_at_timestamp)."),
                 io.Combo.Input("overlap_duration", options=list(H3_OVERLAP_SECONDS_OPTIONS), default="0.92s (22 frames)", optional=True, tooltip="Shared time window between adjacent segments ensuring reference windows match the looping sampler overlap."),
                 io.Custom("WHISPER_MODEL").Input("whisper_model", optional=True, tooltip="Optional Whisper speech recognition model for word-timed transcription."),
                 io.Combo.Input("timestamp_format", options=list(VIDEO_FRAME_TIMESTAMP_FORMATS), default="00.000s", optional=True, tooltip="Timestamp format for transcript outputs matching the timeline nodes."),
                 io.Boolean.Input("enable_whisper", default=True, optional=True, tooltip="When false, skips Whisper transcription and returns an empty transcript."),
                 io.Boolean.Input("cache_large_clips", default=False, optional=True, tooltip="Caches prepared 24 fps clips above the 2 GB threshold (~55s at 0.5 MP or ~28s at 1.0 MP) to disk. Disabled by default so larger clips stream in memory with a warning; enable for fast repeat reads on 1–2 minute videos."),
+                io.Boolean.Input(
+                    "trim_video_list_overlap",
+                    default=False,
+                    optional=True,
+                    tooltip="When enabled, trims the leading overlap frames and matching audio from segments after the first in video_list only, leaving frames_list, audio_list, lengths, and transcribed_audio_list unchanged. Useful when forwarding video_list to a VLM with short overlaps (such as 5 frames / 0.21s) to prevent repeating cut-off words across segment seams; keep disabled for longer overlaps (22+ frames) or when video_list must match frames_list and audio_list 1:1.",
+                ),
+                io.Combo.Input(
+                    "scene_cut_snap",
+                    options=list(H3_SCENE_CUT_SNAP_OPTIONS),
+                    default="disabled",
+                    optional=True,
+                    tooltip="Optional scene-cut snapping on the H3 17-frame grid. Disabled keeps uniform division. When enabled, checks each segment cut and its two neighboring 17-frame grid boundaries (-17 and +17 frames) and moves the cut to whichever candidate has the closest visual scene cut within the selected frame tolerance, without adding intermediate padding.",
+                ),
+                io.Float.Input(
+                    "scene_cut_min_gap_seconds",
+                    default=0.71,
+                    min=0.0,
+                    max=5.0,
+                    step=0.01,
+                    optional=True,
+                    tooltip="Minimum shot duration in seconds for cuts reported in scene_cuts_list and scene_cuts (does not affect video segmentation or scene_cut_snap). Default 0.71s matches MiniMax H3's 17-frame latent step, dropping cuts closer than this gap to clip or segment edges and keeping only the strongest peak when two detections fall too close together. Set to 0.0 to report every raw detected cut.",
+                ),
             ],
             outputs=[
                 io.Image.Output("frames_list", is_output_list=True, tooltip="List of prepared 24 fps video frames with one batch entry per segment."),
@@ -316,21 +339,26 @@ class UC_H3RefVideoSegments(io.ComfyNode):
                 io.Int.Output("width", tooltip="Common video width in pixels matching H3 grid requirements."),
                 io.Int.Output("height", tooltip="Common video height in pixels matching H3 grid requirements."),
                 io.Int.Output("lengths", is_output_list=True, tooltip="List of segment frame lengths at 24 fps."),
-                io.Video.Output("video_list", is_output_list=True, tooltip="List of preview video objects for each segment."),
+                io.Video.Output("video_list", is_output_list=True, tooltip="List of preview/VLM video objects for each segment (trims leading overlap on segments after the first when trim_video_list_overlap is enabled)."),
                 io.String.Output("transcribed_audio_list", is_output_list=True, tooltip="List of word-timed transcripts aligned to each individual segment."),
                 io.Combo.Output("tail_frames", options=["22", "5", "39", "56", "73", "90", "0"], tooltip="The selected overlap frame count (e.g. '22' or '0'), ready to connect directly to tail_frames on MiniMax H3 Clip Continuation Sampler."),
-                io.Int.Output(
-                    "trim_trailing_frames", is_output_list=True, tooltip="Number of padded frames added at the end of each segment to fit the H3 grid (0 for full segments, positive only on the final segment when padded). Connect to trim_trailing_frames on MiniMax H3 Clip Continuation Trim to cut off the padded tail."
-                ),
+                io.Int.Output("trim_trailing_frames", is_output_list=True, tooltip="Number of padded frames added at the end of each segment to fit the H3 grid (0 for full segments, positive only on the final segment when padded). Connect to trim_trailing_frames on MiniMax H3 Clip Continuation Trim to cut off the padded tail."),
                 io.Float.Output("durations", is_output_list=True, tooltip="List of segment durations in seconds at 24 fps as floating-point values."),
+                io.String.Output("scene_cuts_list", is_output_list=True, tooltip="List of detected visual scene-cut timestamps in seconds (one JSON list per segment, aligned to video_list). Connect to detected_scene_cuts on H3 VLM Schema Presets to prevent hallucinated shot cuts and snap shot transitions to real video cuts."),
+                io.String.Output("scene_cuts", display_name="scene_cuts", tooltip="Full-video detected visual scene-cut timestamps in seconds as a single JSON list across the entire prepared clip (identical to running unsegmented). Connect to detected_scene_cuts on H3 VLM Schema Presets for full-video passes."),
             ],
         )
 
     @classmethod
-    def execute(cls, video, megapixels=0.5, duration_seconds=0.0, start_at_timestamp=0.0, segment_count=0, overlap_duration="0.92s (22 frames)", whisper_model=None, timestamp_format="00.000s", enable_whisper=True, cache_large_clips=False) -> io.NodeOutput:
+    def IS_CHANGED(cls, video, megapixels=0.5, duration_seconds=0.0, start_at_timestamp=0.0, segment_count=0, overlap_duration="0.92s (22 frames)", whisper_model=None, timestamp_format="00.000s", enable_whisper=True, cache_large_clips=False, trim_video_list_overlap=False, scene_cut_snap="disabled", scene_cut_min_gap_seconds=0.71):
+        from ..helpers.image_helpers import video_source_hash
+
+        video_hash = video_source_hash(video) or id(video)
+        return f"{video_hash}:{megapixels}:{duration_seconds}:{start_at_timestamp}:{segment_count}:{overlap_duration}:{id(whisper_model)}:{timestamp_format}:{enable_whisper}:{cache_large_clips}:{trim_video_list_overlap}:{scene_cut_snap}:{scene_cut_min_gap_seconds}"
+
+    @classmethod
+    def execute(cls, video, megapixels=0.5, duration_seconds=0.0, start_at_timestamp=0.0, segment_count=0, overlap_duration="0.92s (22 frames)", whisper_model=None, timestamp_format="00.000s", enable_whisper=True, cache_large_clips=False, trim_video_list_overlap=False, scene_cut_snap="disabled", scene_cut_min_gap_seconds=0.71) -> io.NodeOutput:
         of = parse_h3_seconds_option(overlap_duration, 22)
-        frames_list, audio_list, width, height, length_list, video_list, transcript_list, tail_frames_opt, trim_trailing_list = split_h3_video_components_into_segments(
-            video, megapixels, duration_seconds, start_at_timestamp, segment_count, of, whisper_model, timestamp_format, enable_whisper, return_trim_metadata=True, cache_large_clips=cache_large_clips
-        )
+        frames_list, audio_list, width, height, length_list, video_list, transcript_list, tail_frames_opt, trim_trailing_list, preview, scene_cuts_list, full_scene_cuts = split_h3_video_components_into_segments(video, megapixels, duration_seconds, start_at_timestamp, segment_count, of, whisper_model, timestamp_format, enable_whisper, return_trim_metadata=True, return_preview=True, cache_large_clips=cache_large_clips, trim_video_list_overlap=trim_video_list_overlap, scene_cut_snap=scene_cut_snap, return_scene_cuts=True, scene_cut_min_gap_seconds=scene_cut_min_gap_seconds)
         durations = [float(length) / 24.0 for length in length_list]
-        return io.NodeOutput(frames_list, audio_list, width, height, length_list, video_list, transcript_list, tail_frames_opt, trim_trailing_list, durations)
+        return io.NodeOutput(frames_list, audio_list, width, height, length_list, video_list, transcript_list, tail_frames_opt, trim_trailing_list, durations, scene_cuts_list, full_scene_cuts, ui={"h3_reference_range": [preview]})

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import hashlib
+import inspect
 import logging
 import math
 import os
@@ -11,6 +13,7 @@ import re
 import types
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
+from functools import cached_property
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +33,9 @@ import comfy.lora
 from comfy.ldm.flux.math import apply_rope
 from comfy.ldm.ideogram4 import model as ideogram4_model
 from comfy.ldm.krea2 import model as krea2_model
+
+from .minimax_h3_timeline_helpers import MINIMAX_H3_CONTEXT_CONFIG_TYPE as MINIMAX_H3_CONTEXT_CONFIG_TYPE
+from .minimax_h3_timeline_helpers import h3_frames_to_video_latents, h3_snap_frame_count
 
 try:
     from comfy.ldm.moss_image import model as moss_image_model
@@ -56,6 +62,13 @@ MINIMAX_H3_RADIAL_STATE_KEY = "utilscollection_minimax_h3_radial_state"
 MINIMAX_H3_SLA_WRAPPER_KEY = "utilscollection_minimax_h3_sla"
 MINIMAX_H3_SLA_STATE_KEY = "utilscollection_minimax_h3_sla_state"
 MINIMAX_H3_SLA_SAMPLING_SCOPE_KEY = "utilscollection_minimax_h3_sla_sampling_scope"
+MINIMAX_H3_SOL_WRAPPER_KEY = "utilscollection_minimax_h3_sol"
+MINIMAX_H3_SOL_STATE_KEY = "utilscollection_minimax_h3_sol_state"
+MINIMAX_H3_SOL_SAMPLING_SCOPE_KEY = "utilscollection_minimax_h3_sol_sampling_scope"
+SPARK_ATTN_CALLBACK_KEY = "utilscollection_spark_attn"
+SPARK_ATTN_HEAD_DIM = 128
+SPARK_ATTN_BLOCK_SIZE = 64
+SPARK_ATTN_PRODUCER_CHUNK = 4096
 MINIMAX_H3_PROJECTION_FOLDER = "clip_projections"
 MINIMAX_H3_PROJECTED_KEY = "qwen3vl_32b"
 MINIMAX_H3_PROJECTION_PATCH_KEY = "utilscollection_minimax_h3_projection"
@@ -81,11 +94,56 @@ MOSS_IMAGE_EDIT_DIFFUSION_WRAPPER_KEY = "utilscollection_moss_image_edit_diffusi
 MOSS_IMAGE_EDIT_OUTER_SAMPLE_WRAPPER_KEY = "utilscollection_moss_image_edit_outer_sample"
 MOSS_IMAGE_EDIT_ROPE_MODES = ("spatial_aligned", "reference_axis")
 MOSS_IMAGE_EDIT_PRESETS: dict[str, dict[str, Any]] = {
-    "balanced_edit": {"rope_mode": "spatial_aligned", "ref_kv_scale": 1.0, "structure_scale": 1.0, "structure_end_sigma": 0.35, "lowpass_kernel": 5, "uncond_ref_anchor": 0.35, "noise_anchor": 0.25, "end_percent": 0.95},
-    "preserve_structure": {"rope_mode": "spatial_aligned", "ref_kv_scale": 1.15, "structure_scale": 1.35, "structure_end_sigma": 0.20, "lowpass_kernel": 3, "uncond_ref_anchor": 0.55, "noise_anchor": 0.40, "end_percent": 1.0},
-    "subject_reference": {"rope_mode": "reference_axis", "ref_kv_scale": 1.10, "structure_scale": 0.0, "structure_end_sigma": 0.60, "lowpass_kernel": 7, "uncond_ref_anchor": 0.0, "noise_anchor": 0.0, "end_percent": 0.92},
-    "style_reference": {"rope_mode": "reference_axis", "ref_kv_scale": 0.85, "structure_scale": 0.0, "structure_end_sigma": 0.70, "lowpass_kernel": 9, "uncond_ref_anchor": 0.0, "noise_anchor": 0.0, "end_percent": 0.85},
-    "inpaint_only": {"rope_mode": "spatial_aligned", "ref_kv_scale": 0.95, "structure_scale": 0.25, "structure_end_sigma": 0.50, "lowpass_kernel": 5, "uncond_ref_anchor": 0.20, "noise_anchor": 0.15, "end_percent": 1.0},
+    "balanced_edit": {
+        "rope_mode": "spatial_aligned",
+        "ref_kv_scale": 1.0,
+        "structure_scale": 1.0,
+        "structure_end_sigma": 0.35,
+        "lowpass_kernel": 5,
+        "uncond_ref_anchor": 0.35,
+        "noise_anchor": 0.25,
+        "end_percent": 0.95
+    },
+    "preserve_structure": {
+        "rope_mode": "spatial_aligned",
+        "ref_kv_scale": 1.15,
+        "structure_scale": 1.35,
+        "structure_end_sigma": 0.20,
+        "lowpass_kernel": 3,
+        "uncond_ref_anchor": 0.55,
+        "noise_anchor": 0.40,
+        "end_percent": 1.0
+    },
+    "subject_reference": {
+        "rope_mode": "reference_axis",
+        "ref_kv_scale": 1.10,
+        "structure_scale": 0.0,
+        "structure_end_sigma": 0.60,
+        "lowpass_kernel": 7,
+        "uncond_ref_anchor": 0.0,
+        "noise_anchor": 0.0,
+        "end_percent": 0.92
+    },
+    "style_reference": {
+        "rope_mode": "reference_axis",
+        "ref_kv_scale": 0.85,
+        "structure_scale": 0.0,
+        "structure_end_sigma": 0.70,
+        "lowpass_kernel": 9,
+        "uncond_ref_anchor": 0.0,
+        "noise_anchor": 0.0,
+        "end_percent": 0.85
+    },
+    "inpaint_only": {
+        "rope_mode": "spatial_aligned",
+        "ref_kv_scale": 0.95,
+        "structure_scale": 0.25,
+        "structure_end_sigma": 0.50,
+        "lowpass_kernel": 5,
+        "uncond_ref_anchor": 0.20,
+        "noise_anchor": 0.15,
+        "end_percent": 1.0
+    },
 }
 
 
@@ -145,6 +203,7 @@ def _projection_layers(data: dict[str, torch.Tensor]) -> list[int]:
 
 
 class MiniMaxH3ProjectionModel(torch.nn.Module):
+
     def __init__(self, data: dict[str, torch.Tensor], tap: int):
         super().__init__()
         self.tap = tap
@@ -285,7 +344,7 @@ class _MiniMaxH3ProjectedTokenizer:
                     for index in range(0, frames.shape[0], 2):
                         midpoint = (timestamps[index] + timestamps[index + 1]) / 2.0
                         add_text(f"<{float(midpoint):.1f} seconds>")
-                        add_vision(frames[index : index + 2], video_block=True)
+                        add_vision(frames[index:index + 2], video_block=True)
         else:
             for index, image in enumerate(images, start=1):
                 add_text(f"<Picture {index}>: ")
@@ -294,11 +353,12 @@ class _MiniMaxH3ProjectedTokenizer:
         if not entries:
             entries.append((MINIMAX_H3_PAD_TOKEN, 1.0))
         if return_word_ids:
-            entries = [entry + (0,) for entry in entries]
+            entries = [entry + (0, ) for entry in entries]
         return {MINIMAX_H3_PROJECTED_KEY: [entries]}
 
 
 class MiniMaxH3ProjectedCLIP:
+
     def __init__(self, base: Any, projection_name: str, projection_model: MiniMaxH3ProjectionModel | None = None, projection_patcher: Any = None, original_methods: tuple[Callable, Callable] | None = None):
         source_key = getattr(base.cond_stage_model, "clip_name", None)
         if source_key not in MINIMAX_H3_SOURCE_KEYS:
@@ -452,7 +512,7 @@ def resolve_pdd_partition(num_steps: int, nfe: int, partition_text: str = "", tr
         if any(size < 1 for size in sizes) or sum(sizes) != num_steps:
             raise ValueError(f"partition {sizes} must contain positive block sizes summing to {num_steps}; received {sum(sizes)}")
     elif num_steps % nfe == 0:
-        sizes = (num_steps // nfe,) * nfe
+        sizes = (num_steps // nfe, ) * nfe
     elif nfe in PDD_DEFAULT_PARTITIONS and sum(PDD_DEFAULT_PARTITIONS[nfe]) == num_steps:
         sizes = PDD_DEFAULT_PARTITIONS[nfe]
     else:
@@ -475,7 +535,7 @@ def pdd_partition_starts(sizes: tuple[int, ...]) -> tuple[int, ...]:
 
 def pdd_block_boundaries(num_steps: int, sizes: tuple[int, ...]) -> tuple[float, ...]:
     fine = pdd_fine_sigmas(PDD_VIDEO_SHIFT, num_steps)
-    return tuple(fine[start] for start in pdd_partition_starts(sizes)) + (0.0,)
+    return tuple(fine[start] for start in pdd_partition_starts(sizes)) + (0.0, )
 
 
 def fuse_pdd_heads(bank_weight: torch.Tensor, bank_bias: torch.Tensor, fine: tuple[float, ...], sizes: tuple[int, ...]) -> tuple[torch.Tensor, torch.Tensor]:
@@ -530,7 +590,7 @@ def convert_pdd_lora(state_dict: dict[str, torch.Tensor], alpha: float) -> tuple
         down = torch.cat([part[0] for part in parts], dim=0)
         up = torch.zeros(output * 3, rank * 3, dtype=parts[0][1].dtype)
         for index, (_, value) in enumerate(parts):
-            up[index * output : (index + 1) * output, index * rank : (index + 1) * rank] = value
+            up[index * output:(index + 1) * output, index * rank:(index + 1) * rank] = value
         emit(f"{destination}.attn.qkv_proj", down, up, alpha * 3.0)
 
     def convert_linear(source, destination, half_swap=False):
@@ -601,7 +661,7 @@ def rebase_pdd_adaln(lora_state: dict[str, torch.Tensor], center: torch.Tensor, 
     for key in list(rebased):
         if not key.endswith(".adaln_proj.linear.lora_A.weight"):
             continue
-        module = key[: -len(".lora_A.weight")]
+        module = key[:-len(".lora_A.weight")]
         down = rebased.pop(f"{module}.lora_A.weight").to(torch.float64)
         up = rebased.pop(f"{module}.lora_B.weight").to(torch.float64)
         alpha = rebased.pop(f"{module}.alpha", None)
@@ -632,6 +692,7 @@ def rebase_pdd_for_pruned_model(model: Any, lora_state: dict[str, torch.Tensor])
 
 
 class MiniMaxH3PDDHeadBank(torch.nn.Module):
+
     def __init__(self, video_weight: torch.Tensor, video_bias: torch.Tensor, audio_weight: torch.Tensor, audio_bias: torch.Tensor) -> None:
         super().__init__()
         # Core's ModelPatcher loads parameter-backed modules; buffer-only modules
@@ -650,6 +711,7 @@ class MiniMaxH3PDDHeadBank(torch.nn.Module):
 
 
 class MiniMaxH3PDDExecutionState:
+
     def __init__(self) -> None:
         self.sigma = contextvars.ContextVar("utilscollection_minimax_h3_pdd_sigma", default=None)
 
@@ -789,17 +851,33 @@ class _MiniMaxH3WindowState:
         self.accumulated_relative_l1 = 0.0
         self.consecutive_skips = 0
         self.cached_at_sigma: float | None = None
+        self.last_warmup_phase: bool | None = None
 
-    def reset(self) -> None:
+    def invalidate_residual(self) -> None:
         self.cache_valid = False
         self.residual_buffer = None
         self.previous_feature_signature = None
-        self.layout_signature = None
-        self.last_seen_timestep = None
-        self.step_counter = 0
         self.accumulated_relative_l1 = 0.0
         self.consecutive_skips = 0
         self.cached_at_sigma = None
+
+    def reset(self) -> None:
+        self.invalidate_residual()
+        self.layout_signature = None
+        self.last_seen_timestep = None
+        self.step_counter = 0
+        self.last_warmup_phase = None
+
+
+def _format_h3_win_tag(window_key: Any) -> str:
+    if not window_key or window_key[0] is None:
+        return ""
+    wp = window_key[0]
+    if isinstance(wp, tuple) and len(wp) >= 2:
+        return f" [window {wp[0]}..{wp[1]}]"
+    if isinstance(wp, tuple) and len(wp) == 1:
+        return f" [window {wp[0]}]"
+    return f" [window {wp}]"
 
 
 class MiniMaxH3Cache:
@@ -950,46 +1028,72 @@ class MiniMaxH3Cache:
             return float(timestep)
         return None
 
-    def _store_residual(self, residual: torch.Tensor, state: _MiniMaxH3WindowState | None = None) -> None:
-        if state is None:
-            state = self._active_state
-        if self.device == "cuda" and residual.device.type != "cuda":
-            raise ValueError("MiniMax H3 cache device is set to cuda, but the model is not running on CUDA.")
+    @staticmethod
+    def _target_rows(hidden_states: torch.Tensor, cache_ranges: tuple[tuple[int, int], ...]) -> tuple[tuple[int, int], ...]:
+        # Only the audio and video rows reach the final layer, so only they need a residual.
+        length = hidden_states.shape[0]
+        rows = tuple((start, min(end, length)) for start, end in cache_ranges if start < min(end, length))
+        return rows or ((0, length), )
 
+    def _residual_device(self, hidden_states: torch.Tensor) -> torch.device:
+        if self.device == "cuda":
+            if hidden_states.device.type != "cuda":
+                raise ValueError("MiniMax H3 cache device is set to cuda, but the model is not running on CUDA.")
+            return hidden_states.device
         if self.device == "cpu":
-            target_device = torch.device("cpu")
-        elif self.device == "cuda":
-            target_device = residual.device
-        else:
-            try:
-                free_mem = comfy.model_management.get_free_memory(residual.device)
-                target_device = torch.device("cpu") if free_mem < 2 * 1024**3 else residual.device
-            except Exception:
-                target_device = residual.device
-
-        residual = residual.detach()
+            return torch.device("cpu")
         try:
-            buffer = state.residual_buffer
-            if buffer is None or buffer.shape != residual.shape or buffer.dtype != residual.dtype or buffer.device != target_device:
-                buffer = torch.empty(residual.shape, dtype=residual.dtype, device=target_device)
-                state.residual_buffer = buffer
-            buffer.copy_(residual, non_blocking=(target_device.type == "cuda"))
-            state.cache_valid = True
+            free_mem = comfy.model_management.get_free_memory(hidden_states.device)
+        except Exception:
+            return hidden_states.device
+        return torch.device("cpu") if free_mem < 2 * 1024**3 else hidden_states.device
+
+    def _residual_storage(self, state: _MiniMaxH3WindowState, hidden_states: torch.Tensor, rows: tuple[tuple[int, int], ...]) -> torch.Tensor:
+        shape = (sum(end - start for start, end in rows), *hidden_states.shape[1:])
+        device = self._residual_device(hidden_states)
+        buffer = state.residual_buffer
+        if buffer is not None and tuple(buffer.shape) == shape and buffer.dtype == hidden_states.dtype and buffer.device == device:
+            return buffer
+        state.residual_buffer = buffer = None
+        try:
+            buffer = torch.empty(shape, dtype=hidden_states.dtype, device=device)
         except torch.OutOfMemoryError:
             if self.device == "cuda":
                 raise
-            state.residual_buffer = residual.to("cpu", copy=True)
-            state.cache_valid = True
+            buffer = torch.empty(shape, dtype=hidden_states.dtype, device="cpu")
+        state.residual_buffer = buffer
+        return buffer
 
-    def _apply_residual(self, hidden_states: torch.Tensor, state: _MiniMaxH3WindowState | None = None) -> torch.Tensor:
-        if state is None:
-            state = self._active_state
+    def _run_and_cache(self, state: _MiniMaxH3WindowState, args: dict[str, Any], original_block: Callable[[dict[str, Any]], dict[str, Any]], hidden_states: torch.Tensor, rows: tuple[tuple[int, int], ...]) -> dict[str, Any]:
+        # Core blocks add into their input in place, so the baseline is copied out first.
+        # It goes straight into the residual buffer, which then becomes output - baseline in place.
+        state.cache_valid = False
+        buffer = self._residual_storage(state, hidden_states, rows)
+        offset = 0
+        for start, end in rows:
+            buffer[offset:offset + end - start].copy_(hidden_states[start:end].detach())
+            offset += end - start
+        result = original_block(args)
+        output = result["img"].detach()
+        offset = 0
+        for start, end in rows:
+            residual = buffer[offset:offset + end - start]
+            torch.sub(output[start:end].to(buffer.device), residual, out=residual)
+            offset += end - start
+        state.cache_valid = True
+        state.accumulated_relative_l1 = 0.0
+        return result
+
+    def _apply_residual(self, hidden_states: torch.Tensor, state: _MiniMaxH3WindowState, rows: tuple[tuple[int, int], ...]) -> torch.Tensor:
         residual = state.residual_buffer if state.cache_valid else None
         if residual is None:
             return hidden_states
-        if residual.device != hidden_states.device or residual.dtype != hidden_states.dtype:
-            residual = residual.to(device=hidden_states.device, dtype=hidden_states.dtype, non_blocking=True)
-        return hidden_states + residual
+        output = hidden_states.clone()
+        offset = 0
+        for start, end in rows:
+            output[start:end] += residual[offset:offset + end - start].to(device=output.device, dtype=output.dtype, non_blocking=True)
+            offset += end - start
+        return output
 
     def __call__(self, args: dict[str, Any], extra_options: dict[str, Any]) -> dict[str, Any]:
         original_block = extra_options["original_block"]
@@ -999,6 +1103,8 @@ class MiniMaxH3Cache:
 
         cache_ranges = tuple(tuple(pair) for pair in args.get("cache_ranges", ()))
         current_layout = (tuple(hidden_states.shape), hidden_states.dtype, hidden_states.device, args.get("block_count"), cache_ranges)
+        rows = self._target_rows(hidden_states, cache_ranges)
+        current_signature = None
 
         if state.layout_signature is None:
             state.layout_signature = current_layout
@@ -1006,9 +1112,19 @@ class MiniMaxH3Cache:
             state.reset()
             state.layout_signature = current_layout
 
+        warmup_phase = bool((args.get("transformer_options") or {}).get("uc_h3_sequential_warmup", False))
+        if state.last_warmup_phase is not None and state.last_warmup_phase != warmup_phase:
+            state.invalidate_residual()
+        state.last_warmup_phase = warmup_phase
+
         timestep = self._timestep_value(args.get("timestep"))
         if timestep is None:
             return original_block(args)
+        if state.last_seen_timestep is not None and timestep > state.last_seen_timestep + 1e-4:
+            # Non-monotonic sigma jump (e.g. Core sequential warmup moving to next window without a context_window tag)
+            state.reset()
+            state.layout_signature = current_layout
+            state.last_warmup_phase = warmup_phase
         if state.last_seen_timestep != timestep:
             state.last_seen_timestep = timestep
             state.step_counter += 1
@@ -1031,9 +1147,9 @@ class MiniMaxH3Cache:
                 self.skip_count += 1
                 state.consecutive_skips += 1
                 if self.verbose:
-                    win_tag = f" [window {window_key[0][0]}..{window_key[0][1]}]" if (window_key and window_key[0]) else ""
+                    win_tag = _format_h3_win_tag(window_key)
                     logging.info("[UtilsCollection MiniMax H3 Cache%s] Step %s SKIP (relative L1 %.4f < %.4f).", win_tag, state.step_counter, state.accumulated_relative_l1, self.reuse_threshold)
-                return {"img": self._apply_residual(hidden_states, state)}
+                return {"img": self._apply_residual(hidden_states, state, rows)}
 
             reasons = []
             if not below_threshold:
@@ -1045,29 +1161,15 @@ class MiniMaxH3Cache:
             skip_reason = ", ".join(reasons)
 
         if self.verbose:
-            win_tag = f" [window {window_key[0][0]}..{window_key[0][1]}]" if (window_key and window_key[0]) else ""
+            win_tag = _format_h3_win_tag(window_key)
             logging.info("[UtilsCollection MiniMax H3 Cache%s] Step %s RUN (%s).", win_tag, state.step_counter, skip_reason)
 
         self.run_count += 1
         state.consecutive_skips = 0
         state.cache_valid = False
-        state.previous_feature_signature = self._feature_signature(hidden_states, cache_ranges)
+        state.previous_feature_signature = current_signature if current_signature is not None else self._feature_signature(hidden_states, cache_ranges)
 
-        try:
-            free_mem = comfy.model_management.get_free_memory(hidden_states.device)
-            offload_baseline = self.device == "cpu" or free_mem < 2 * 1024**3
-        except Exception:
-            offload_baseline = self.device == "cpu"
-
-        start_hidden_states = hidden_states.detach().cpu() if offload_baseline else hidden_states.detach().clone()
-        result = original_block(args)
-        output = result["img"]
-        diff = output - (start_hidden_states.to(output.device) if offload_baseline else start_hidden_states)
-        del start_hidden_states
-        self._store_residual(diff, state)
-        del diff
-        state.accumulated_relative_l1 = 0.0
-        return result
+        return self._run_and_cache(state, args, original_block, hidden_states, rows)
 
 
 class MiniMaxH3SamplingScope:
@@ -1091,162 +1193,41 @@ class MiniMaxH3SamplingScope:
             self.cache.finish()
 
 
-def run_minimax_h3_blocks(model: minimax_model.MiniMaxH3Model, hidden_states: torch.Tensor, timestep_embedding: torch.Tensor, mod_segments: list[tuple[int, int, int]], rope_freqs: torch.Tensor, transformer_options: dict[str, Any], start: int = 0, end: int | None = None) -> torch.Tensor:
-    """Run a bounded H3 block range while preserving Core block replacements."""
+def minimax_h3_block_loop_run_blocks(self: minimax_model.MiniMaxH3Model, h: torch.Tensor, t_emb: torch.Tensor, mod_segments: list[tuple[int, int, Any]], layout: Any, transformer_options: dict[str, Any]) -> torch.Tensor:
+    """Core ``_run_blocks`` behind one model-patchable ``("dit", "block_loop", 0)`` boundary.
 
-    blocks_replace = transformer_options.get("patches_replace", {}).get("dit", {})
-    end = len(model.blocks) if end is None else end
-    blocks = list(model.blocks[start:end])
-    prefetch_queue = comfy.model_prefetch.make_prefetch_queue(blocks, hidden_states.device, transformer_options)
-    for index in range(start, end):
-        block = model.blocks[index]
-        comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, hidden_states.device, block, malloc_scope="block")
-        if ("double_block", index) in blocks_replace:
+    Core ``_forward`` stays in charge of masks, PDD grids and the final layer; only the block stack is wrapped.
+    """
 
-            def block_wrapper(block_args: dict[str, Any]) -> dict[str, torch.Tensor]:
-                return {"img": block(block_args["img"], block_args["t_emb"], block_args["mod_segments"], block_args["rope_freqs"], transformer_options=block_args["transformer_options"])}
+    run_core_blocks = type(self)._run_blocks
+    block_loop = transformer_options.get("patches_replace", {}).get("dit", {}).get(("block_loop", 0))
+    if block_loop is None:
+        return run_core_blocks(self, h, t_emb, mod_segments, layout, transformer_options)
 
-            hidden_states = blocks_replace[("double_block", index)]({"img": hidden_states, "t_emb": timestep_embedding, "mod_segments": mod_segments, "rope_freqs": rope_freqs, "transformer_options": transformer_options}, {"original_block": block_wrapper})["img"]
-        else:
-            hidden_states = block(hidden_states, timestep_embedding, mod_segments, rope_freqs, transformer_options=transformer_options)
-    if prefetch_queue is not None:
-        comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, hidden_states.device, None, malloc_scope="block")
-    return hidden_states
+    def block_loop_wrapper(block_args: dict[str, Any]) -> dict[str, torch.Tensor]:
+        return {"img": run_core_blocks(self, block_args["img"], block_args["t_emb"], block_args["mod_segments"], block_args["layout"], block_args["transformer_options"])}
+
+    target_ranges = tuple((start, end, kind) for start, end, kind in layout.segments if kind in ("audio", "video"))
+    block_args = {
+        "img": h,
+        # The sampler sigma; the caches use it to detect step changes and as noise level.
+        "timestep": transformer_options.get("sigmas"),
+        "t_emb": t_emb,
+        "mod_segments": mod_segments,
+        "layout": layout,
+        "transformer_options": transformer_options,
+        "cache_ranges": tuple((start, end) for start, end, _ in target_ranges),
+        "target_ranges": target_ranges,
+        "block_count": len(self.blocks),
+    }
+    return block_loop(block_args, {"original_block": block_loop_wrapper})["img"]
 
 
-def minimax_h3_block_patch_forward(self: minimax_model.MiniMaxH3Model, x: list[torch.Tensor], timestep: torch.Tensor, context: torch.Tensor, transformer_options: dict[str, Any] = {}, minimax_payload: dict[str, Any] | None = None, **kwargs: Any) -> list[torch.Tensor]:
-    """Current Core H3 forward with one model-patchable block-loop boundary."""
-
-    del kwargs
-    video_x, audio_x = x[0], x[1]
-    orig_t, orig_h, orig_w = video_x.shape[2:5]
-    video_x = comfy.ldm.common_dit.pad_to_patch_size(video_x, self.patch_size)
-    if video_x.shape[0] != 1:
-        raise ValueError("MiniMax H3 supports batch size 1")
-    payload = minimax_payload or {}
-    device = video_x.device
-    dtype = context.dtype
-
-    latent_t, lat_h, lat_w = video_x.shape[2:5]
-    audio_t = audio_x.shape[-1]
-    text_len = context.shape[1]
-    layout = payload.get("layout")
-    if layout is None or layout.signature != (text_len, latent_t, lat_h, lat_w, audio_t):
-        layout = minimax_model.PackedLayout(text_len, latent_t, lat_h, lat_w, audio_t, keyframes=payload.get("keyframes"), refs=payload.get("refs"))
-
-    shift_v = float(transformer_options.get("minimax_h3_sigma_shift_video", self.sigma_shift_video))
-    shift_a = float(transformer_options.get("minimax_h3_sigma_shift_audio", self.sigma_shift_audio))
-    sigma_v = (timestep.flatten()[0] / 1000.0).float().clamp(min=1e-6)
-    t_v = float(1.0 - sigma_v)
-    t_a = float(1.0 - minimax_model.time_shift_sigma(sigma_v, shift_v, shift_a))
-
-    vis_aug = float(payload.get("visual_cond_noise_aug", minimax_model.VISUAL_COND_TIMESTEP))
-    aud_aug = float(payload.get("audio_cond_noise_aug", minimax_model.AUDIO_COND_TIMESTEP))
-    has_vis_cond = any(kind in ("cond", "ref_img") for _, _, kind in layout.segments)
-    has_aud_cond = any(kind in ("cond_audio", "ref_audio") for _, _, kind in layout.segments)
-    seg_t = {"text": t_v, "video": t_v, "audio": t_a, "cond": max(t_v, vis_aug), "ref_img": max(t_v, vis_aug), "cond_audio": max(t_a, aud_aug), "ref_audio": max(t_a, aud_aug)}
-    unique_t = sorted({t_v, t_a} | ({seg_t["cond"]} if has_vis_cond else set()) | ({seg_t["cond_audio"]} if has_aud_cond else set()))
-    t_row = {value: index for index, value in enumerate(unique_t)}
-    seg_tag = {"text": 1, "video": 0, "audio": 2, "cond": 0, "ref_img": 0, "cond_audio": 2, "ref_audio": 2}
-
-    text_tags = payload.get("text_token_tags")
-    mod_segments = []
-    for start, end, kind in layout.segments:
-        row_base = t_row[seg_t[kind]] * 3
-        if kind == "text" and text_tags is not None:
-            tags = text_tags.view(-1).tolist()
-            run_start = 0
-            for index in range(1, end - start + 1):
-                if index == end - start or tags[index] != tags[run_start]:
-                    mod_segments.append((start + run_start, start + index, row_base + int(tags[run_start])))
-                    run_start = index
-        else:
-            mod_segments.append((start, end, row_base + seg_tag[kind]))
-
-    if hasattr(self, "_embed_and_pack"):
-        hidden_states = self._embed_and_pack(video_x, audio_x, context, layout, payload, transformer_options)
-    else:
-        img_update = layout.img_update.to(device)
-        audio_update = layout.audio_update.to(device)
-        video_rows = minimax_model.patchify_video(video_x.to(torch.float32), self.patch_size)
-        audio_rows = minimax_model.pack_audio(audio_x.to(torch.float32))
-        cond_video_rows = self._cond_video_rows(payload, device)
-        cond_audio_rows = self._cond_audio_rows(payload, device)
-
-        all_video_rows = video_rows
-        if cond_video_rows is not None:
-            all_video_rows = torch.empty(img_update.shape[0], video_rows.shape[1], dtype=torch.float32, device=device)
-            all_video_rows[~img_update] = cond_video_rows
-            all_video_rows[img_update] = video_rows
-        all_audio_rows = audio_rows
-        if cond_audio_rows is not None:
-            all_audio_rows = torch.empty(audio_update.shape[0], audio_rows.shape[1], dtype=torch.float32, device=device)
-            all_audio_rows[~audio_update] = cond_audio_rows
-            all_audio_rows[audio_update] = audio_rows
-
-        video_embed = self.video_patch_proj(all_video_rows).to(dtype)
-        audio_embed = self.audio_patch_proj(all_audio_rows).to(dtype)
-        text_states = context[0]
-        if text_states.shape[-1] != self.hidden_size:
-            text_states = self.token_refiner(self.condition_proj(text_states), transformer_options=transformer_options)
-
-        hidden_states = torch.empty(layout.seq_len, self.hidden_size, dtype=dtype, device=device)
-        video_offset = audio_offset = 0
-        for start, end, kind in layout.segments:
-            length = end - start
-            if kind == "text":
-                hidden_states[start:end] = text_states
-            elif kind in ("cond", "ref_img", "video"):
-                hidden_states[start:end] = video_embed[video_offset : video_offset + length]
-                video_offset += length
-            else:
-                hidden_states[start:end] = audio_embed[audio_offset : audio_offset + length]
-                audio_offset += length
-    out_v_dtype = video_x.dtype
-    out_a_dtype = audio_x.dtype
-    del video_x, audio_x
-
-    t_values = torch.tensor(unique_t, dtype=torch.float32, device=device)
-    if self.use_adaln_curves:
-        table = comfy.model_management.cast_to(self.adaln_t_table, device=device)
-        position = t_values.clamp(0.0, 1.0) * (table.shape[0] - 1)
-        lower = position.floor().long().clamp(max=table.shape[0] - 2)
-        timestep_embedding = torch.lerp(table[lower], table[lower + 1], (position - lower).unsqueeze(1))
-    else:
-        timestep_embedding = self.time_embedder(t_values).to(dtype)
-
-    rope_freqs = minimax_model.rope_rotation_table(self.rope_freqs(layout.position_ids, device), dtype)
-    blocks_replace = transformer_options.get("patches_replace", {}).get("dit", {})
-    cache_ranges = tuple((start, end) for start, end, kind in layout.segments if kind in ("audio", "video"))
-    if ("block_loop", 0) in blocks_replace:
-
-        def block_loop_wrapper(block_args: dict[str, Any]) -> dict[str, torch.Tensor]:
-            return {"img": run_minimax_h3_blocks(self, block_args["img"], block_args["t_emb"], block_args["mod_segments"], block_args["rope_freqs"], block_args["transformer_options"], block_args.get("start", 0), block_args.get("end"))}
-
-        hidden_states = blocks_replace[("block_loop", 0)](
-            {
-                "img": hidden_states,
-                "timestep": timestep,
-                "t_emb": timestep_embedding,
-                "mod_segments": mod_segments,
-                "rope_freqs": rope_freqs,
-                "transformer_options": transformer_options,
-                "cache_ranges": cache_ranges,
-                "target_ranges": tuple((start, end, kind) for start, end, kind in layout.segments if kind in ("audio", "video")),
-                "block_count": len(self.blocks),
-            },
-            {"original_block": block_loop_wrapper},
-        )["img"]
-    else:
-        hidden_states = run_minimax_h3_blocks(self, hidden_states, timestep_embedding, mod_segments, rope_freqs, transformer_options)
-
-    video_seg = next((start, end, t_row[seg_t["video"]]) for start, end, kind in layout.segments if kind == "video")
-    audio_seg = next((start, end, t_row[seg_t["audio"]]) for start, end, kind in layout.segments if kind == "audio")
-    video_result, audio_result = self.final_layer(hidden_states, timestep_embedding, video_seg, audio_seg, sigma_v, transformer_options.get("sample_sigmas"), (shift_v, shift_a))
-    video_out = minimax_model.unpatchify_video(video_result, latent_t, lat_h // 2, lat_w // 2, self.latents_dim, self.patch_size)
-    video_out = video_out[:, :, :orig_t, :orig_h, :orig_w]
-    audio_out = minimax_model.unpack_audio(audio_result)
-    return [-video_out.to(out_v_dtype), -audio_out.to(out_a_dtype)]
+def _install_minimax_h3_block_loop(patched_model: Any, diffusion_model: Any, cache: Any) -> None:
+    if not callable(getattr(type(diffusion_model), "_run_blocks", None)):
+        raise ValueError("MiniMax H3 Cache needs MiniMaxH3Model._run_blocks from ComfyUI core (2026-11-10 or newer); update ComfyUI.")
+    patched_model.add_object_patch("diffusion_model._run_blocks", types.MethodType(minimax_h3_block_loop_run_blocks, diffusion_model))
+    patched_model.set_model_patch_replace(cache, "dit", "block_loop", 0)
 
 
 def patch_minimax_h3_cache_model(model: Any, reuse_threshold: float, start_percent: float, end_percent: float, max_steps: int, device: str, verbose: bool) -> Any:
@@ -1263,17 +1244,30 @@ def patch_minimax_h3_cache_model(model: Any, reuse_threshold: float, start_perce
     cache = MiniMaxH3Cache(reuse_threshold=reuse_threshold, start_percent=start_percent, end_percent=end_percent, max_steps=max_steps, device=device, verbose=verbose)
     if hasattr(patched_model, "model_options"):
         patched_model.model_options[MINIMAX_H3_CACHE_OWNER_KEY] = True
-    bound_forward = types.MethodType(minimax_h3_block_patch_forward, diffusion_model)
-    patched_model.add_object_patch("diffusion_model._forward", bound_forward)
-    patched_model.set_model_patch_replace(cache, "dit", "block_loop", 0)
+    _install_minimax_h3_block_loop(patched_model, diffusion_model, cache)
     patched_model.add_wrapper(comfy.patcher_extension.WrappersMP.OUTER_SAMPLE, MiniMaxH3SamplingScope(cache))
     return patched_model
 
 
 DIFFUSION_CACHE_PRESETS = {
-    "balanced": {"composition_cutoff": 0.75, "detail_protection": 0.15, "base_threshold": 0.05, "max_noise_span": 0.20},
-    "high_fidelity": {"composition_cutoff": 0.65, "detail_protection": 0.25, "base_threshold": 0.03, "max_noise_span": 0.12},
-    "high_speed": {"composition_cutoff": 0.85, "detail_protection": 0.10, "base_threshold": 0.08, "max_noise_span": 0.30},
+    "balanced": {
+        "composition_cutoff": 0.75,
+        "detail_protection": 0.15,
+        "base_threshold": 0.05,
+        "max_noise_span": 0.20
+    },
+    "high_fidelity": {
+        "composition_cutoff": 0.65,
+        "detail_protection": 0.25,
+        "base_threshold": 0.03,
+        "max_noise_span": 0.12
+    },
+    "high_speed": {
+        "composition_cutoff": 0.85,
+        "detail_protection": 0.10,
+        "base_threshold": 0.08,
+        "max_noise_span": 0.30
+    },
 }
 
 
@@ -1307,12 +1301,10 @@ class MiniMaxH3DiffusionCache(MiniMaxH3Cache):
         self.total_steps: int = 1
         self._window_states: dict[Any, _MiniMaxH3WindowState] = {}
         self._active_window_key: Any = None
-        self.cached_at_sigma: float | None = None
         self.reset()
 
     def reset(self) -> None:
         super().reset()
-        self.cached_at_sigma = None
 
     def begin(self, schedule: Any) -> None:
         self.reset()
@@ -1375,6 +1367,8 @@ class MiniMaxH3DiffusionCache(MiniMaxH3Cache):
 
         cache_ranges = tuple(tuple(pair) for pair in args.get("cache_ranges", ()))
         current_layout = (tuple(hidden_states.shape), hidden_states.dtype, hidden_states.device, args.get("block_count"), cache_ranges)
+        rows = self._target_rows(hidden_states, cache_ranges)
+        current_signature = None
 
         if state.layout_signature is None:
             state.layout_signature = current_layout
@@ -1382,9 +1376,19 @@ class MiniMaxH3DiffusionCache(MiniMaxH3Cache):
             state.reset()
             state.layout_signature = current_layout
 
+        warmup_phase = bool((args.get("transformer_options") or {}).get("uc_h3_sequential_warmup", False))
+        if state.last_warmup_phase is not None and state.last_warmup_phase != warmup_phase:
+            state.invalidate_residual()
+        state.last_warmup_phase = warmup_phase
+
         timestep = self._timestep_value(args.get("timestep"))
         if timestep is None:
             return original_block(args)
+        if state.last_seen_timestep is not None and timestep > state.last_seen_timestep + 1e-4:
+            # Non-monotonic sigma jump (e.g. Core sequential warmup moving to next window without a context_window tag)
+            state.reset()
+            state.layout_signature = current_layout
+            state.last_warmup_phase = warmup_phase
         if state.last_seen_timestep != timestep:
             state.last_seen_timestep = timestep
             state.step_counter += 1
@@ -1411,9 +1415,9 @@ class MiniMaxH3DiffusionCache(MiniMaxH3Cache):
                 self.skip_count += 1
                 state.consecutive_skips += 1
                 if self.verbose:
-                    win_tag = f" [window {window_key[0][0]}..{window_key[0][1]}]" if (window_key and window_key[0]) else ""
+                    win_tag = _format_h3_win_tag(window_key)
                     logging.info("[UtilsCollection MiniMax H3 Diffusion Cache%s] Step %s (noise %.3f) SKIP (relative L1 %.4f < %.4f, delta noise %.3f <= %.3f).", win_tag, state.step_counter, normalized_noise, state.accumulated_relative_l1, self.reuse_threshold, noise_delta, self.max_noise_span)
-                return {"img": self._apply_residual(hidden_states, state)}
+                return {"img": self._apply_residual(hidden_states, state, rows)}
 
             reasons = []
             if not in_cache_phase:
@@ -1428,30 +1432,16 @@ class MiniMaxH3DiffusionCache(MiniMaxH3Cache):
             skip_reason = ", ".join(reasons)
 
         if self.verbose:
-            win_tag = f" [window {window_key[0][0]}..{window_key[0][1]}]" if (window_key and window_key[0]) else ""
+            win_tag = _format_h3_win_tag(window_key)
             logging.info("[UtilsCollection MiniMax H3 Diffusion Cache%s] Step %s (noise %.3f) RUN (%s).", win_tag, state.step_counter, normalized_noise, skip_reason)
 
         self.run_count += 1
         state.consecutive_skips = 0
         state.cache_valid = False
         state.cached_at_sigma = normalized_noise
-        state.previous_feature_signature = self._feature_signature(hidden_states, cache_ranges)
+        state.previous_feature_signature = current_signature if current_signature is not None else self._feature_signature(hidden_states, cache_ranges)
 
-        try:
-            free_mem = comfy.model_management.get_free_memory(hidden_states.device)
-            offload_baseline = self.device == "cpu" or free_mem < 2 * 1024**3
-        except Exception:
-            offload_baseline = self.device == "cpu"
-
-        start_hidden_states = hidden_states.detach().cpu() if offload_baseline else hidden_states.detach().clone()
-        result = original_block(args)
-        output = result["img"]
-        diff = output - (start_hidden_states.to(output.device) if offload_baseline else start_hidden_states)
-        del start_hidden_states
-        self._store_residual(diff, state)
-        del diff
-        state.accumulated_relative_l1 = 0.0
-        return result
+        return self._run_and_cache(state, args, original_block, hidden_states, rows)
 
 
 class MiniMaxH3DiffusionSamplingScope:
@@ -1492,9 +1482,7 @@ def patch_minimax_h3_diffusion_cache_model(model: Any, preset: str = "balanced",
     cache = MiniMaxH3DiffusionCache(preset=preset, composition_cutoff=composition_cutoff, detail_protection=detail_protection, drift_tolerance=drift_tolerance, max_noise_span=max_noise_span, device=device, verbose=verbose)
     if hasattr(patched_model, "model_options"):
         patched_model.model_options[MINIMAX_H3_CACHE_OWNER_KEY] = True
-    bound_forward = types.MethodType(minimax_h3_block_patch_forward, diffusion_model)
-    patched_model.add_object_patch("diffusion_model._forward", bound_forward)
-    patched_model.set_model_patch_replace(cache, "dit", "block_loop", 0)
+    _install_minimax_h3_block_loop(patched_model, diffusion_model, cache)
     patched_model.add_wrapper(comfy.patcher_extension.WrappersMP.OUTER_SAMPLE, MiniMaxH3DiffusionSamplingScope(cache))
     return patched_model
 
@@ -1551,11 +1539,76 @@ class MiniMaxH3SlaAttentionConfig:
             raise ValueError("MiniMax H3 SLA reference-media protection must be Off, Light, or Heavy Enforcement.")
         if self.dense_backend not in SLA_DENSE_BACKENDS:
             raise ValueError("Choose a supported MiniMax H3 SLA dense backend.")
-        _parse_h3_sla_dense_steps(self.dense_steps)
+        _ = self.dense_step_set
+        return self
+
+    @cached_property
+    def dense_step_set(self) -> frozenset[int]:
+        return _parse_h3_sla_dense_steps(self.dense_steps)
+
+
+SOL_SINK_CONDITIONING_MODES = ("exact_kv_and_rows", "exact_kv", "off")
+
+
+@dataclass(frozen=True)
+class MiniMaxH3SolAttentionConfig:
+    tau: float = 1.3
+    block_size: int = 64
+    start_percent: float = 0.0
+    end_percent: float = 1.0
+    sink_conditioning: str = "exact_kv_and_rows"
+    dense_backend: str = "auto"
+    minimum_sequence_length: int = 4096
+
+    def validate(self) -> MiniMaxH3SolAttentionConfig:
+        if not math.isfinite(self.tau) or not (0.0 <= self.tau <= 4.0):
+            raise ValueError("MiniMax H3 Sol tau must be finite and in [0.0, 4.0].")
+        if self.block_size not in (64, 128):
+            raise ValueError("MiniMax H3 Sol block size must be 64 or 128.")
+        if not math.isfinite(self.start_percent) or not (0.0 <= self.start_percent <= 1.0):
+            raise ValueError("MiniMax H3 Sol start_percent must be in [0.0, 1.0].")
+        if not math.isfinite(self.end_percent) or not (0.0 <= self.end_percent <= 1.0):
+            raise ValueError("MiniMax H3 Sol end_percent must be in [0.0, 1.0].")
+        if self.start_percent > self.end_percent:
+            raise ValueError("MiniMax H3 Sol start_percent must be less than or equal to end_percent.")
+        if self.sink_conditioning not in SOL_SINK_CONDITIONING_MODES:
+            raise ValueError("MiniMax H3 Sol sink_conditioning must be exact_kv_and_rows, exact_kv, or off.")
+        if self.dense_backend not in SLA_DENSE_BACKENDS:
+            raise ValueError("Choose a supported MiniMax H3 Sol dense backend.")
+        if self.minimum_sequence_length < 0:
+            raise ValueError("MiniMax H3 Sol minimum sequence length must be zero or greater.")
         return self
 
 
-UNIFIED_ATTENTION_MODES = ("disabled", "FlashAttention", "SageAttention", "Sparse / MiniMax H3 SLA", "Sparse / MiniMax H3 Radial")
+@dataclass(frozen=True)
+class SparkAttentionConfig:
+    keep_percent: float = 20.0
+    start_percent: float = 0.0
+    end_percent: float = 1.0
+    min_tokens: int = 0
+    dense_blocks: str = ""
+    sink_conditioning: str = "exact_kv_and_rows"
+    dense_backend: str = "pytorch"
+
+    def validate(self) -> SparkAttentionConfig:
+        if not math.isfinite(self.keep_percent) or not (0.5 <= self.keep_percent <= 95.0):
+            raise ValueError("Spark-Attn keep_percent must be finite and in [0.5, 95.0].")
+        if not math.isfinite(self.start_percent) or not (0.0 <= self.start_percent <= 1.0):
+            raise ValueError("Spark-Attn start_percent must be in [0.0, 1.0].")
+        if not math.isfinite(self.end_percent) or not (0.0 <= self.end_percent <= 1.0):
+            raise ValueError("Spark-Attn end_percent must be in [0.0, 1.0].")
+        if self.start_percent > self.end_percent:
+            raise ValueError("Spark-Attn start_percent must be less than or equal to end_percent.")
+        if self.min_tokens < 0:
+            raise ValueError("Spark-Attn min_tokens must be zero or greater.")
+        if self.sink_conditioning not in SOL_SINK_CONDITIONING_MODES:
+            raise ValueError("Spark-Attn sink_conditioning must be exact_kv_and_rows, exact_kv, or off.")
+        if self.dense_backend not in SLA_DENSE_BACKENDS:
+            raise ValueError("Choose a supported Spark-Attn dense backend.")
+        return self
+
+
+UNIFIED_ATTENTION_MODES = ("disabled", "ComfyKitchen", "FlashAttention", "SageAttention", "Sparse / Spark-Attn", "Sparse / MiniMax H3 SLA", "Sparse / MiniMax H3 Sol", "Sparse / MiniMax H3 Radial")
 
 CUSTOM_SAGE_MODES = ("auto", "sageattn_qk_int8_pv_fp16_cuda", "sageattn_qk_int8_pv_fp16_triton", "sageattn_qk_int8_pv_fp8_cuda", "sageattn_qk_int8_pv_fp8_cuda++", "sageattn3", "sageattn3_per_block_mean")
 
@@ -1569,14 +1622,6 @@ def _call_attention_function(attention_function: Callable[..., torch.Tensor]) ->
     def override(_original: Callable[..., torch.Tensor], *args: Any, **kwargs: Any) -> torch.Tensor:
         wrapped = getattr(attention_function, "__wrapped__", attention_function)
         return wrapped(*args, **kwargs)
-
-    return override
-
-
-def _call_attention_with_fallback(attention_function: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]:
-
-    def override(original: Callable[..., torch.Tensor], *args: Any, **kwargs: Any) -> torch.Tensor:
-        return attention_function(original, *args, **kwargs)
 
     return override
 
@@ -1677,20 +1722,35 @@ def _parse_h3_sla_dense_steps(value: str) -> frozenset[int]:
     return frozenset(steps)
 
 
+def _attention_on_taken_tensors(attention_function: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]:
+
+    def attention(q, k, v, *args: Any, **kwargs: Any) -> torch.Tensor:
+        return attention_function(q.take(), k.take(), v.take(), *args, **kwargs)
+
+    return attention
+
+
+def _optimized_attention_on_containers(q, k, v, *args: Any, **kwargs: Any) -> torch.Tensor:
+    # Called from inside wrap_attn, so kwargs carry its in-wrapper flag and the global backend consumes the containers itself.
+    return comfy.ldm.modules.attention.optimized_attention(q, k, v, *args, **kwargs)
+
+
 def _resolve_h3_sla_dense_backend(backend: str) -> Callable[..., torch.Tensor] | None:
+    """Return a dense attention callable that consumes AttentionTensorContainer q, k, v, or None for the caller's own backend."""
     if backend == "auto":
         return None
     if backend == "pytorch":
-        return _call_attention_function(comfy.ldm.modules.attention.attention_pytorch)
+        return _attention_on_taken_tensors(comfy.ldm.modules.attention.attention_pytorch.__wrapped__)
     if backend == "comfy_kitchen":
         for name in ("attention_comfy_kitchen_int8", "attention_ck", "attention_composable_kernel"):
             candidate = getattr(comfy.ldm.modules.attention, name, None)
             if callable(candidate):
-                return _call_attention_function(candidate)
+                container_function = getattr(candidate, "container_function", None)
+                return container_function if container_function is not None else _attention_on_taken_tensors(getattr(candidate, "__wrapped__", candidate))
         raise RuntimeError("MiniMax H3 SLA dense backend comfy_kitchen is unavailable in this ComfyUI installation.")
     if backend in CUSTOM_SAGE_MODES:
         try:
-            return _call_attention_function(_make_sage_backend(backend, False))
+            return _attention_on_taken_tensors(_make_sage_backend(backend, False))
         except (AttributeError, ImportError) as error:
             raise RuntimeError(f"MiniMax H3 SLA dense backend {backend} is unavailable: {error}") from error
     raise ValueError("Choose a supported MiniMax H3 SLA dense backend.")
@@ -1789,7 +1849,7 @@ def _h3_radial_block_mask(state: dict[str, Any], device: torch.device) -> torch.
     if last_video_block < first_video_block:
         return plan
 
-    plan[first_video_block : last_video_block + 1, first_video_block : last_video_block + 1] = False
+    plan[first_video_block:last_video_block + 1, first_video_block:last_video_block + 1] = False
     frame_tokens = state["tokens_per_frame"]
     frame_count = state["frame_count"]
 
@@ -1806,7 +1866,7 @@ def _h3_radial_block_mask(state: dict[str, Any], device: torch.device) -> torch.
             if frame_distance == 0:
                 plan[output_block, input_block] = True
                 continue
-            radius = frame_tokens // 2 if frame_distance == 1 else max(block_size, int((2 ** frame_tokens.bit_length()) * state["config"].decay_factor / 2**frame_distance))
+            radius = frame_tokens // 2 if frame_distance == 1 else max(block_size, int((2**frame_tokens.bit_length()) * state["config"].decay_factor / 2**frame_distance))
             plan[output_block, input_block] = output_left <= input_right + radius and input_left <= output_right + radius
     return plan
 
@@ -1902,7 +1962,7 @@ def _patch_h3_radial_attention(model: Any, config: MiniMaxH3RadialAttentionConfi
     options[UNIFIED_ATTENTION_OWNER_KEY] = "Sparse / MiniMax H3 Radial"
     patched.remove_wrappers_with_key(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, MINIMAX_H3_RADIAL_WRAPPER_KEY)
     patched.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, MINIMAX_H3_RADIAL_WRAPPER_KEY, _make_h3_radial_wrapper(config))
-    for index, block in enumerate(diffusion_model.blocks[config.dense_blocks :], start=config.dense_blocks):
+    for index, block in enumerate(diffusion_model.blocks[config.dense_blocks:], start=config.dense_blocks):
         original = block.attn.forward
         patched_forward = _make_h3_radial_attention_forward(original, config)
         if config.allow_compile:
@@ -1922,45 +1982,72 @@ def _sla_block_ranges(ranges: tuple[tuple[int, int], ...], block_size: int, bloc
     return tuple(blocks)
 
 
-def _sla_pool_tokens(value: torch.Tensor, block_size: int) -> torch.Tensor:
-    batch, sequence, heads, head_dim = value.shape
-    block_count = math.ceil(sequence / block_size)
-    padded = block_count * block_size
-    if padded != sequence:
-        value = F.pad(value, (0, 0, 0, 0, 0, padded - sequence))
-    pooled = value.transpose(1, 2).reshape(batch, heads, block_count, block_size, head_dim).sum(dim=3)
-    counts = torch.arange(block_count, device=value.device).mul(block_size).add(block_size).clamp(max=sequence)
-    counts = counts.sub(torch.arange(block_count, device=value.device).mul(block_size)).to(pooled.dtype)
-    return pooled / counts.view(1, 1, block_count, 1)
+def _sla_merge_block_ranges(ranges: tuple[tuple[int, int], ...]) -> tuple[tuple[int, int], ...]:
+    merged: list[tuple[int, int]] = []
+    for first, last in sorted(ranges):
+        if merged and first <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], last))
+        else:
+            merged.append((first, last))
+    return tuple(merged)
 
 
-def _sla_select_blocks(q: torch.Tensor, k: torch.Tensor, config: MiniMaxH3SlaAttentionConfig, protected_ranges: tuple[tuple[int, int], ...], reference_ranges: tuple[tuple[int, int], ...], previous: torch.Tensor | None) -> tuple[torch.Tensor, int, torch.Tensor | None]:
-    pooled_q = _sla_pool_tokens(q, config.block_size).float()
+def _sla_block_means(value: torch.Tensor, block_size: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return fp32 per-block token means and the token sum of a [batch, heads, tokens, dim] view, reading it in place."""
+    sequence = value.shape[2]
+    full = sequence // block_size
+    sums = value[:, :, :full * block_size].unflatten(2, (full, block_size)).sum(dim=3, dtype=torch.float32)
+    means = sums / block_size
+    if full * block_size < sequence:
+        tail = value[:, :, full * block_size:].sum(dim=2, keepdim=True, dtype=torch.float32)
+        sums = torch.cat((sums, tail), dim=2)
+        means = torch.cat((means, tail / (sequence - full * block_size)), dim=2)
+    return means, sums.sum(dim=2, keepdim=True)
+
+
+# Routing scores are [batch, heads, query blocks, key blocks] in fp32; heads are scored in chunks to keep this transient bounded.
+SLA_SCORE_CHUNK_BYTES = 256 * 1024 * 1024
+
+
+def _sla_select_blocks(q: torch.Tensor, k: torch.Tensor, config: MiniMaxH3SlaAttentionConfig, protected_ranges: tuple[tuple[int, int], ...], reference_ranges: tuple[tuple[int, int], ...], previous: tuple[torch.Tensor, int] | None) -> tuple[torch.Tensor, int, tuple[torch.Tensor, int] | None]:
+    """Select key blocks for each query block of [batch, heads, tokens, dim] q and k; history entries carry their key-block count."""
     key_block = 64 if config.block_size == 128 else config.block_size
-    pooled_k = _sla_pool_tokens(k, key_block) - k.mean(dim=1, dtype=torch.float32)[:, :, None, :]
-    scores = pooled_q @ pooled_k.transpose(-1, -2)
-    key_blocks = scores.shape[-1]
+    pooled_q, _ = _sla_block_means(q, config.block_size)
+    pooled_k, key_sum = _sla_block_means(k, key_block)
+    pooled_k -= key_sum / k.shape[2]
+    batch, heads, query_blocks = pooled_q.shape[:3]
+    key_blocks = pooled_k.shape[2]
     base_count = max(1, min(key_blocks, int((1.0 - config.sparsity) * key_blocks)))
-    forced = torch.zeros(key_blocks, dtype=torch.bool, device=scores.device)
-    for first, last in _sla_block_ranges(protected_ranges, key_block, key_blocks):
-        forced[first:last] = True
-    if config.stabilize_routing and previous is not None and previous.shape[:3] == scores.shape[:3]:
-        scale = scores.detach().abs().amax(dim=-1, keepdim=True).clamp_min(1e-6)
-        scores.scatter_add_(-1, previous.long(), scale.expand_as(previous) * 0.01)
-    reference_count = 0
+    forced = _sla_merge_block_ranges(_sla_block_ranges(protected_ranges, key_block, key_blocks))
     reference_sparsity = {"Off": None, "Light": SLA_REFERENCE_LIGHT_SPARSITY, "Heavy Enforcement": 0.0}[config.protect_reference_media]
+    references = ()
     if reference_sparsity is not None:
-        for first, last in _sla_block_ranges(reference_ranges, key_block, key_blocks):
-            keep = max(1, min(last - first, math.ceil((1.0 - reference_sparsity) * (last - first))))
+        references = tuple((first, last, max(1, min(last - first, math.ceil((1.0 - reference_sparsity) * (last - first))))) for first, last in _sla_block_ranges(reference_ranges, key_block, key_blocks))
+    selected_count = min(key_blocks, base_count + sum(last - first for first, last in forced) + sum(keep for _, _, keep in references))
+    lookup = torch.empty((batch, heads, query_blocks, selected_count), dtype=torch.int32, device=q.device)
+    history = torch.empty((batch, heads, query_blocks, min(4, selected_count)), dtype=torch.int32, device=q.device) if config.stabilize_routing else None
+    # A prior call with another key-block count (another tile, window or prompt length) would index past these scores.
+    stabilize = config.stabilize_routing and previous is not None and previous[1] == key_blocks and previous[0].shape[:3] == (batch, heads, query_blocks)
+    chunk = max(1, SLA_SCORE_CHUNK_BYTES // (batch * query_blocks * key_blocks * 4))
+    for start in range(0, heads, chunk):
+        stop = min(heads, start + chunk)
+        scores = pooled_q[:, start:stop] @ pooled_k[:, start:stop].transpose(-1, -2)
+        if stabilize:
+            prior = previous[0][:, start:stop]
+            scale = scores.abs().amax(dim=-1, keepdim=True).clamp_min(1e-6)
+            scores.scatter_add_(-1, prior.long(), scale.expand_as(prior) * 0.01)
+        for first, last, keep in references:
             selected_reference = torch.topk(scores[..., first:last], keep, dim=-1, sorted=False).indices + first
             scores.scatter_(-1, selected_reference, float("inf"))
-            reference_count += keep
-    if forced.any():
-        scores[..., forced] = float("inf")
-    selected_count = min(key_blocks, base_count + int(forced.sum().item()) + reference_count)
-    selected = torch.topk(scores, selected_count, dim=-1, sorted=False).indices.to(torch.int32).contiguous()
-    history = selected[..., : min(4, selected_count)].contiguous() if config.stabilize_routing else None
-    return selected, selected_count, history
+        for first, last in forced:
+            scores[..., first:last] = float("inf")
+        selected = torch.topk(scores, selected_count, dim=-1, sorted=False).indices
+        del scores
+        lookup[:, start:stop] = selected
+        if history is not None:
+            history[:, start:stop] = selected[..., :history.shape[-1]]
+        del selected
+    return lookup, selected_count, None if history is None else (history, key_blocks)
 
 
 SLA_TRITON_LAUNCH_LADDER = {(32, 32): ((4, 2), (2, 1), (4, 1), (2, 2)), (64, 64): ((4, 1), (4, 3), (8, 3), (8, 1)), (64, 128): ((4, 2), (8, 2), (4, 1)), (128, 64): ((8, 3), (4, 3), (8, 2), (4, 1)), (128, 128): ((8, 2), (4, 2), (8, 1), (4, 1))}
@@ -1969,34 +2056,31 @@ _SLA_TRITON_CHOSEN: dict[tuple[int, int, int], tuple[int, int]] = {}
 if triton is not None:
 
     @triton.jit
-    def _sla_attention_kernel(Q, K, V, scale: tl.constexpr, topk: tl.constexpr, lookup, output, heads: tl.constexpr, query_length: tl.constexpr, key_length: tl.constexpr, query_blocks: tl.constexpr, head_dim: tl.constexpr, query_block: tl.constexpr, key_block: tl.constexpr):
+    def _sla_attention_kernel(Q, K, V, lookup, output, topk, heads, query_length, key_length, query_blocks, stride_qb, stride_qh, stride_qs, stride_kb, stride_kh, stride_ks, stride_vb, stride_vh, stride_vs, stride_ob, stride_oh, stride_os, scale: tl.constexpr, head_dim: tl.constexpr, query_block: tl.constexpr, key_block: tl.constexpr):
         query_block_index = tl.program_id(0).to(tl.int64)
         batch_head_index = tl.program_id(1).to(tl.int64)
         batch_index = batch_head_index // heads
         head_index = batch_head_index % heads
-        hidden = heads * head_dim
-        query_offset = batch_index * query_length * hidden + head_index * head_dim
-        key_offset = batch_index * key_length * hidden + head_index * head_dim
         lookup_offset = (batch_head_index * query_blocks + query_block_index) * topk
         row = query_block_index * query_block + tl.arange(0, query_block)
         column = tl.arange(0, key_block)
         dimension = tl.arange(0, head_dim)
-        query_ptr = Q + query_offset + row[:, None] * hidden + dimension[None, :]
-        output_ptr = output + query_offset + row[:, None] * hidden + dimension[None, :]
+        query_ptr = Q + batch_index * stride_qb + head_index * stride_qh + row[:, None] * stride_qs + dimension[None, :]
+        output_ptr = output + batch_index * stride_ob + head_index * stride_oh + row[:, None] * stride_os + dimension[None, :]
+        key_base = K + batch_index * stride_kb + head_index * stride_kh
+        value_base = V + batch_index * stride_vb + head_index * stride_vh
         running_max = tl.full([query_block], -float("inf"), tl.float32)
         running_sum = tl.zeros([query_block], tl.float32)
         running_output = tl.zeros([query_block, head_dim], tl.float32)
         query = tl.load(query_ptr, mask=row[:, None] < query_length, other=0.0)
         for selection_index in tl.range(topk):
             key_block_index = tl.load(lookup + lookup_offset + selection_index).to(tl.int64)
-            key_start = key_block_index * key_block
-            key_valid = key_start + column < key_length
-            key_ptr = K + key_offset + (key_start + column)[None, :] * hidden + dimension[:, None]
-            value_ptr = V + key_offset + (key_start + column)[:, None] * hidden + dimension[None, :]
-            key = tl.load(key_ptr, mask=key_valid[None, :], other=0.0)
+            key_row = key_block_index * key_block + column
+            key_valid = key_row < key_length
+            key = tl.load(key_base + key_row[None, :] * stride_ks + dimension[:, None], mask=key_valid[None, :], other=0.0)
             logits = tl.dot(query, key) * (scale * 1.4426950408889634)
             logits = tl.where(key_valid[None, :], logits, -float("inf"))
-            value = tl.load(value_ptr, mask=key_valid[:, None], other=0.0)
+            value = tl.load(value_base + key_row[:, None] * stride_vs + dimension[None, :], mask=key_valid[:, None], other=0.0)
             local_max = tl.max(logits, 1)
             next_max = tl.maximum(running_max, local_max)
             probabilities = tl.math.exp2(logits - next_max[:, None])
@@ -2008,18 +2092,20 @@ if triton is not None:
 
 
 def _sla_sparse_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, lookup: torch.Tensor, selected_count: int, config: MiniMaxH3SlaAttentionConfig) -> torch.Tensor:
+    """Attend [batch, heads, tokens, dim] views in place; return [batch, tokens, heads, dim]."""
     if triton is None:
         raise RuntimeError("MiniMax H3 SLA requires Triton.")
-    batch, sequence, heads, head_dim = q.shape
+    batch, heads, sequence, head_dim = q.shape
     key_block = 64 if config.block_size == 128 else config.block_size
     query_blocks = triton.cdiv(sequence, config.block_size)
-    output = torch.empty_like(q)
+    output = torch.empty((batch, sequence, heads, head_dim), dtype=q.dtype, device=q.device)
+    output_hnd = output.transpose(1, 2)
     key = (config.block_size, key_block, head_dim)
-    ladder = (_SLA_TRITON_CHOSEN[key],) if key in _SLA_TRITON_CHOSEN else SLA_TRITON_LAUNCH_LADDER[(config.block_size, key_block)]
+    ladder = (_SLA_TRITON_CHOSEN[key], ) if key in _SLA_TRITON_CHOSEN else SLA_TRITON_LAUNCH_LADDER[(config.block_size, key_block)]
     last_error = None
     for num_warps, num_stages in ladder:
         try:
-            _sla_attention_kernel[(query_blocks, batch * heads)](q, k, v, head_dim**-0.5, selected_count, lookup, output, heads, sequence, k.shape[1], query_blocks, head_dim, config.block_size, key_block, num_warps=num_warps, num_stages=num_stages)
+            _sla_attention_kernel[(query_blocks, batch * heads)](q, k, v, lookup, output, selected_count, heads, sequence, k.shape[2], query_blocks, *q.stride()[:3], *k.stride()[:3], *v.stride()[:3], *output_hnd.stride()[:3], scale=head_dim**-0.5, head_dim=head_dim, query_block=config.block_size, key_block=key_block, num_warps=num_warps, num_stages=num_stages)
         except triton.runtime.errors.OutOfResources as error:
             last_error = error
             continue
@@ -2028,23 +2114,25 @@ def _sla_sparse_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, loo
     raise last_error if last_error is not None else RuntimeError("MiniMax H3 SLA found no viable Triton launch configuration.")
 
 
-def _sla_sampler_step_index(transformer_options: dict[str, Any], timestep: torch.Tensor) -> tuple[int, int] | None:
+def _sla_sampler_step_index(transformer_options: dict[str, Any]) -> tuple[int, int] | None:
+    # The diffusion model's timestep is in model units (sigma * 1000 for H3); the sampler's own sigma is in transformer_options.
     sigmas = transformer_options.get("sample_sigmas")
-    if not isinstance(sigmas, torch.Tensor) or sigmas.ndim != 1 or len(sigmas) < 2:
+    current = transformer_options.get("sigmas")
+    if not isinstance(sigmas, torch.Tensor) or sigmas.ndim != 1 or len(sigmas) < 2 or not isinstance(current, torch.Tensor) or current.numel() == 0:
         return None
-    current = timestep.flatten()[0].to(sigmas.dtype)
+    current = current.flatten()[0].to(sigmas.device, sigmas.dtype)
     index = int((torch.searchsorted(-sigmas, -current, right=True) - 1).clamp(0, len(sigmas) - 2).item())
     return index, len(sigmas) - 1
 
 
-def _sla_dense_step(transformer_options: dict[str, Any], timestep: torch.Tensor, config: MiniMaxH3SlaAttentionConfig) -> str | None:
-    step = _sla_sampler_step_index(transformer_options, timestep)
+def _sla_dense_step(transformer_options: dict[str, Any], config: MiniMaxH3SlaAttentionConfig) -> str | None:
+    step = _sla_sampler_step_index(transformer_options)
     if step is None:
-        if config.dense_tail_steps > 0 or _parse_h3_sla_dense_steps(config.dense_steps):
+        if config.dense_tail_steps > 0 or config.dense_step_set:
             return "sampling schedule is unavailable"
         return None
     index, total_steps = step
-    if index in _parse_h3_sla_dense_steps(config.dense_steps):
+    if index in config.dense_step_set:
         return f"sampling step {index} is configured dense"
     if config.dense_tail_steps > 0 and index >= total_steps - config.dense_tail_steps:
         return f"one of the final {config.dense_tail_steps} sampler steps is configured dense"
@@ -2059,18 +2147,38 @@ def _report_sla_fallback(state: dict[str, Any], reason: str, level: int = loggin
     logging.getLogger(__name__).log(level, "MiniMax H3 SLA using dense attention: %s", reason)
 
 
-def _run_h3_sla_dense_attention(state: dict[str, Any], original: Callable[..., torch.Tensor], *args: Any, **kwargs: Any) -> torch.Tensor:
-    backend = state.get("dense_backend")
-    if backend is None:
-        return original(*args, **kwargs)
-    return backend(original, *args, **kwargs)
+def _sla_layout_ranges(layout: Any, config: MiniMaxH3SlaAttentionConfig) -> tuple[tuple[tuple[int, int], ...], tuple[tuple[int, int], ...]]:
+    protected_ranges = []
+    reference_ranges = []
+    for start, stop, kind in layout.segments:
+        if config.protect_audio and kind in ("text", "audio", "cond_audio", "ref_audio"):
+            protected_ranges.append((int(start), int(stop)))
+        elif kind in ("cond", "ref_img", "ref_video", "video_ref"):
+            reference_ranges.append((int(start), int(stop)))
+    return tuple(protected_ranges), tuple(reference_ranges)
+
+
+def _run_h3_sla_sparse(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, current: dict[str, Any], layout: Any, config: MiniMaxH3SlaAttentionConfig, state: dict[str, Any]) -> torch.Tensor:
+    # The model's own layout for this forward: correct for every context window and spatial tile.
+    if "ranges" not in current:
+        current["ranges"] = _sla_layout_ranges(layout, config)
+    q, k, v = (value if value.stride(-1) == 1 else value.contiguous() for value in (q, k, v))
+    call_index = current["call_index"]
+    current["call_index"] = call_index + 1
+    lookup, selected_count, history = _sla_select_blocks(q, k, config, *current["ranges"], state["history"].get(call_index))
+    output = _sla_sparse_attention(q, k, v, lookup, selected_count, config)
+    if history is not None:
+        state["history"][call_index] = history
+    return output
 
 
 def _make_h3_sla_override(config: MiniMaxH3SlaAttentionConfig, state: dict[str, Any]) -> Callable[..., torch.Tensor]:
+    """Return the attention override. Its container_function receives core's AttentionTensorContainer inputs untaken."""
 
-    def override(original, q, k, v, heads, mask=None, skip_reshape=False, skip_output_reshape=False, **kwargs):
+    def run(dense, q, k, v, heads, mask=None, skip_reshape=False, skip_output_reshape=False, **kwargs):
         options = kwargs.get("transformer_options") or {}
         current = options.get(MINIMAX_H3_SLA_STATE_KEY)
+        query = q.peek()
         reason = None
         if state.get("sparse_disabled_reason") is not None:
             reason = state["sparse_disabled_reason"]
@@ -2080,32 +2188,40 @@ def _make_h3_sla_override(config: MiniMaxH3SlaAttentionConfig, state: dict[str, 
             reason = current.get("dense_reason", "this sampler step is configured dense")
         elif mask is not None:
             reason = "the attention call has a mask"
-        elif not skip_reshape or q.ndim != 4 or q.shape[-1] != 128:
+        elif not skip_reshape or query.ndim != 4 or query.shape[-1] != 128:
             reason = "the attention call is not MiniMax H3 packed self-attention"
-        elif q.dtype not in (torch.float16, torch.bfloat16):
-            reason = f"the attention dtype is {q.dtype}"
-        elif q.shape[2] < config.minimum_sequence_length:
-            reason = f"sequence length {q.shape[2]} is below {config.minimum_sequence_length}"
-        elif q.device.type != "cuda":
+        elif query.dtype not in (torch.float16, torch.bfloat16):
+            reason = f"the attention dtype is {query.dtype}"
+        elif query.shape[2] < config.minimum_sequence_length:
+            reason = f"sequence length {query.shape[2]} is below {config.minimum_sequence_length}"
+        elif query.device.type != "cuda":
             reason = "the attention call is not on CUDA"
+        elif options.get("minimax_h3_layout") is None:
+            reason = "MiniMax H3 layout metadata is unavailable"
+        batch, sequence = query.shape[0], query.shape[-2]
+        # Holding a view of the shared qkv buffer here would stop a container-consuming dense backend from freeing it.
+        del query
         if reason is not None:
             _report_sla_fallback(state, reason)
-            return _run_h3_sla_dense_attention(state, original, q, k, v, heads, mask=mask, skip_reshape=skip_reshape, skip_output_reshape=skip_output_reshape, **kwargs)
+            return dense(q, k, v, heads, mask=mask, skip_reshape=skip_reshape, skip_output_reshape=skip_output_reshape, **kwargs)
         try:
-            q_nhd, k_nhd, v_nhd = (value.transpose(1, 2).contiguous() for value in (q, k, v))
-            call_index = current["call_index"]
-            current["call_index"] = call_index + 1
-            lookup, selected_count, history = _sla_select_blocks(q_nhd, k_nhd, config, current["protected_ranges"], current["reference_ranges"], state["history"].get(call_index))
-            output = _sla_sparse_attention(q_nhd, k_nhd, v_nhd, lookup, selected_count, config)
-            if history is not None:
-                state["history"][call_index] = history
-            return output.transpose(1, 2) if skip_output_reshape else output.reshape(q.shape[0], q.shape[2], -1)
+            output = _run_h3_sla_sparse(q.peek(), k.peek(), v.peek(), current, options["minimax_h3_layout"], config, state)
+            return output.transpose(1, 2) if skip_output_reshape else output.reshape(batch, sequence, -1)
         except Exception as error:
             state["history"].clear()
             state["sparse_disabled_reason"] = f"the sparse kernel failed with {error.__class__.__name__}: {error}"
             _report_sla_fallback(state, state["sparse_disabled_reason"], logging.WARNING)
-            return _run_h3_sla_dense_attention(state, original, q, k, v, heads, mask=mask, skip_reshape=skip_reshape, skip_output_reshape=skip_output_reshape, **kwargs)
+        # Outside the except block, so the traceback no longer pins the sparse attempt's tensors.
+        return dense(q, k, v, heads, mask=mask, skip_reshape=skip_reshape, skip_output_reshape=skip_output_reshape, **kwargs)
 
+    def override(original, q, k, v, *args, **kwargs):
+        dense = state.get("dense_backend") or _attention_on_taken_tensors(original)
+        return run(dense, comfy.ldm.modules.attention.AttentionTensorContainer(q), comfy.ldm.modules.attention.AttentionTensorContainer(k), comfy.ldm.modules.attention.AttentionTensorContainer(v), *args, **kwargs)
+
+    def container_function(q, k, v, *args, **kwargs):
+        return run(state.get("dense_backend") or _optimized_attention_on_containers, q, k, v, *args, **kwargs)
+
+    override.container_function = container_function
     return override
 
 
@@ -2126,6 +2242,7 @@ def _restore_h3_sla_reduced_precision_accumulation(previous: dict[str, bool]) ->
 
 
 class MiniMaxH3SlaSamplingScope:
+
     def __init__(self, state: dict[str, Any], config: MiniMaxH3SlaAttentionConfig) -> None:
         self.state = state
         self.config = config
@@ -2134,40 +2251,40 @@ class MiniMaxH3SlaSamplingScope:
         self.state["history"].clear()
         self.state["reported_fallbacks"].clear()
         self.state["sparse_disabled_reason"] = None
+        self.state["last_timestep"] = None
+        self.state["last_window_key"] = None
         previous = _set_h3_sla_reduced_precision_accumulation(False) if self.config.disable_fp16_accumulation else {}
         try:
             return sample_fn(*args, **kwargs)
         finally:
             self.state["history"].clear()
+            self.state["last_timestep"] = None
+            self.state["last_window_key"] = None
             _restore_h3_sla_reduced_precision_accumulation(previous)
 
 
 def _make_h3_sla_wrapper(config: MiniMaxH3SlaAttentionConfig, state: dict[str, Any]):
 
-    def wrapper(executor, x, timestep, context, transformer_options=None, minimax_payload=None, **kwargs):
+    def wrapper(executor, x, timestep, context, transformer_options=None, **kwargs):
         options = dict(transformer_options or {})
-        layout = (minimax_payload or {}).get("layout")
-        protected_ranges = []
-        reference_ranges = []
-        for start, stop, kind in getattr(layout, "segments", ()) or ():
-            if config.protect_audio and kind in ("text", "audio", "cond_audio", "ref_audio"):
-                protected_ranges.append((int(start), int(stop)))
-            elif kind in ("cond", "ref_img", "ref_video", "video_ref"):
-                reference_ranges.append((int(start), int(stop)))
+        win_key = _extract_window_key({"transformer_options": options})
+        cur_ts = MiniMaxH3Cache._timestep_value(timestep)
+        prev_ts = state.get("last_timestep")
+        if win_key != state.get("last_window_key") or (cur_ts is not None and prev_ts is not None and cur_ts > prev_ts + 1e-4):
+            state["history"].clear()
+        state["last_window_key"] = win_key
+        if cur_ts is not None:
+            state["last_timestep"] = cur_ts
         dense_reason = state.get("sparse_disabled_reason")
-        if dense_reason is None and layout is None:
-            dense_reason = "MiniMax H3 layout metadata is unavailable"
-        elif dense_reason is None:
-            dense_reason = _sla_dense_step(options, timestep, config)
+        if dense_reason is None:
+            dense_reason = _sla_dense_step(options, config)
         if config.disable_fp16_accumulation:
             _set_h3_sla_reduced_precision_accumulation(False)
-        current = {"dense": dense_reason is not None, "dense_reason": dense_reason, "call_index": 0, "protected_ranges": tuple(protected_ranges), "reference_ranges": tuple(reference_ranges)}
+        current = {"dense": dense_reason is not None, "dense_reason": dense_reason, "call_index": 0}
         if dense_reason is not None:
             state["history"].clear()
             _report_sla_fallback(state, dense_reason)
         options[MINIMAX_H3_SLA_STATE_KEY] = current
-        if minimax_payload is not None:
-            kwargs["minimax_payload"] = minimax_payload
         try:
             return executor(x, timestep, context, options, **kwargs)
         except Exception:
@@ -2190,7 +2307,7 @@ def _patch_h3_sla_attention(model: Any, config: MiniMaxH3SlaAttentionConfig) -> 
     state = {"history": {}, "reported_fallbacks": set(), "sparse_disabled_reason": None, "dense_backend": _resolve_h3_sla_dense_backend(config.dense_backend)}
     options = _ensure_transformer_options(patched)
     options[UNIFIED_ATTENTION_OWNER_KEY] = "Sparse / MiniMax H3 SLA"
-    options["optimized_attention_override"] = _call_attention_with_fallback(_make_h3_sla_override(config, state))
+    options["optimized_attention_override"] = _make_h3_sla_override(config, state)
     patched.remove_wrappers_with_key(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, MINIMAX_H3_SLA_WRAPPER_KEY)
     patched.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, MINIMAX_H3_SLA_WRAPPER_KEY, _make_h3_sla_wrapper(config, state))
     patched.remove_wrappers_with_key(comfy.patcher_extension.WrappersMP.OUTER_SAMPLE, MINIMAX_H3_SLA_SAMPLING_SCOPE_KEY)
@@ -2211,12 +2328,891 @@ def _patch_h3_sla_attention(model: Any, config: MiniMaxH3SlaAttentionConfig) -> 
     return patched
 
 
+SOL_TRITON_LAUNCH_LADDER = {64: ((4, 2), (4, 1), (8, 2), (8, 1)), 128: ((8, 2), (4, 2), (4, 1), (8, 1))}
+_SOL_TRITON_CHOSEN: dict[tuple[int, int], tuple[int, int]] = {}
+_SOL_LOG2E = 1.4426950408889634
+
+
+def _sol_pool_blocks(value: torch.Tensor, block_size: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return fp32 per-block means, per-block sums, and live block lengths from a [B, H, S, D] view without copying value."""
+    sequence = value.shape[2]
+    full = sequence // block_size
+    tail_len = sequence - full * block_size
+    if full > 0:
+        sums = value[:, :, :full * block_size].unflatten(2, (full, block_size)).sum(dim=3, dtype=torch.float32)
+        means = sums / float(block_size)
+        lengths = torch.full((full, ), float(block_size), dtype=torch.float32, device=value.device)
+    else:
+        sums = torch.empty((value.shape[0], value.shape[1], 0, value.shape[3]), dtype=torch.float32, device=value.device)
+        means = sums
+        lengths = torch.empty((0, ), dtype=torch.float32, device=value.device)
+    if tail_len > 0:
+        tail_sum = value[:, :, full * block_size:].sum(dim=2, keepdim=True, dtype=torch.float32)
+        sums = torch.cat((sums, tail_sum), dim=2)
+        means = torch.cat((means, tail_sum / float(tail_len)), dim=2)
+        lengths = torch.cat((lengths, torch.tensor([float(tail_len)], dtype=torch.float32, device=value.device)), dim=0)
+    return means, sums, lengths
+
+
+def _sol_sink_ranges(layout: Any, tokens: int, block_size: int, sink_conditioning: str) -> tuple[tuple[int, int], tuple[int, int]]:
+    """MiniMax H3 conditioning rows as (exact-KV blocks, dense-query blocks)."""
+    if sink_conditioning == "off" or layout is None or getattr(layout, "seq_len", None) != tokens:
+        return (0, 0), (0, 0)
+    segments = getattr(layout, "segments", ()) or ()
+    video = next(((int(start), int(stop)) for start, stop, kind in segments if kind == "video"), None)
+    if video is None or video[0] <= 0:
+        return (0, 0), (0, 0)
+    sink_kv = (0, (video[0] + block_size - 1) // block_size)
+    if sink_conditioning != "exact_kv_and_rows":
+        return sink_kv, (0, 0)
+    audio = next(((int(start), int(stop)) for start, stop, kind in segments if kind == "audio"), None)
+    if audio is None:
+        return sink_kv, sink_kv
+    return sink_kv, (audio[0] // block_size, sink_kv[1])
+
+
+def _sol_route_and_tail(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    config: MiniMaxH3SolAttentionConfig,
+    layout: Any,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute Sol adaptive block routing and exact pooled-tail softmax accumulators in fp32."""
+    batch, heads, sequence, head_dim = q.shape
+    block_size = config.block_size
+    log2s = (head_dim**-0.5) * _SOL_LOG2E
+
+    q_mean, _, _ = _sol_pool_blocks(q, block_size)
+    k_mean_blocks, _, lengths = _sol_pool_blocks(k, block_size)
+    _, v_sum_blocks, _ = _sol_pool_blocks(v, block_size)
+    k_global_mean = k_mean_blocks.mean(dim=2, keepdim=True)
+    kcc = k_mean_blocks - k_global_mean
+    kc_var = kcc.pow(2).mean(dim=2)
+    n_blocks = q_mean.shape[2]
+
+    (sink_kv0, sink_kv1), (sink_q0, sink_q1) = _sol_sink_ranges(layout, sequence, block_size, config.sink_conditioning)
+    idx = torch.arange(n_blocks, device=q.device)
+    forced = (idx[None, :] - idx[:, None]).abs() <= 1
+    if sink_kv1 > sink_kv0:
+        forced[:, sink_kv0:sink_kv1] = True
+    if sink_q1 > sink_q0:
+        forced[sink_q0:sink_q1, :] = True
+    forced_4d = forced.view(1, 1, n_blocks, n_blocks)
+
+    exact_mask = torch.empty((batch, heads, n_blocks, n_blocks), dtype=torch.bool, device=q.device)
+    tail_max = torch.empty((batch, heads, n_blocks), dtype=torch.float32, device=q.device)
+    tail_den = torch.empty((batch, heads, n_blocks), dtype=torch.float32, device=q.device)
+    tail_num = torch.empty((batch, heads, n_blocks, head_dim), dtype=torch.float32, device=q.device)
+
+    lengths_view = lengths.view(1, 1, 1, n_blocks)
+    chunk = max(1, SLA_SCORE_CHUNK_BYTES // max(1, batch * n_blocks * n_blocks * 4))
+    for start in range(0, heads, chunk):
+        stop = min(heads, start + chunk)
+        qm_c = q_mean[:, start:stop]
+        kcc_c = kcc[:, start:stop]
+        colmean = (qm_c @ kcc_c.transpose(-1, -2)) * log2s
+        var = (qm_c.pow(2) * kc_var[:, start:stop].unsqueeze(2)).sum(dim=-1)
+        thr = config.tau * torch.sqrt(var * (log2s * log2s) + 1e-6).unsqueeze(-1)
+        exact = (colmean > thr) | forced_4d
+        exact_mask[:, start:stop] = exact
+
+        tail_logits = colmean.masked_fill(exact, float("-inf"))
+        t_max = tail_logits.amax(dim=-1)
+        has_tail = (~exact).any(dim=-1)
+        safe_max = torch.where(has_tail, t_max, torch.zeros_like(t_max))
+        weights = torch.exp2(tail_logits - safe_max.unsqueeze(-1)).masked_fill(exact, 0.0)
+        tail_max[:, start:stop] = torch.where(has_tail, t_max, torch.full_like(t_max, float("-inf")))
+        tail_den[:, start:stop] = (weights * lengths_view).sum(dim=-1)
+        tail_num[:, start:stop] = weights @ v_sum_blocks[:, start:stop]
+        del colmean, tail_logits, weights, exact
+
+    exact_indices = exact_mask.nonzero(as_tuple=False)[:, 3].to(torch.int32).contiguous()
+    exact_counts = exact_mask.sum(dim=-1, dtype=torch.int32).reshape(-1).contiguous()
+    exact_offsets = (torch.cumsum(exact_counts, dim=0, dtype=torch.int64) - exact_counts).contiguous()
+    return (
+        k_global_mean.squeeze(2).contiguous(),
+        tail_max.reshape(-1).contiguous(),
+        tail_den.reshape(-1).contiguous(),
+        tail_num.reshape(-1, head_dim).contiguous(),
+        exact_offsets,
+        exact_counts,
+        exact_indices,
+    )
+
+
+if triton is not None:
+
+    @triton.jit
+    def _sol_attention_kernel(
+        Q,
+        K,
+        V,
+        K_mean,
+        Tail_max,
+        Tail_den,
+        Tail_num,
+        exact_offsets,
+        exact_counts,
+        exact_indices,
+        output,
+        heads,
+        seq_length,
+        n_blocks,
+        stride_qb,
+        stride_qh,
+        stride_qs,
+        stride_kb,
+        stride_kh,
+        stride_ks,
+        stride_vb,
+        stride_vh,
+        stride_vs,
+        stride_kmb,
+        stride_kmh,
+        stride_ob,
+        stride_oh,
+        stride_os,
+        log2_scale: tl.constexpr,
+        head_dim: tl.constexpr,
+        block_size: tl.constexpr,
+    ):
+        query_block_index = tl.program_id(0).to(tl.int64)
+        batch_head_index = tl.program_id(1).to(tl.int64)
+        batch_index = batch_head_index // heads
+        head_index = batch_head_index % heads
+        row_id = batch_head_index * n_blocks + query_block_index
+
+        row = query_block_index * block_size + tl.arange(0, block_size)
+        column = tl.arange(0, block_size)
+        dimension = tl.arange(0, head_dim)
+
+        query_ptr = Q + batch_index * stride_qb + head_index * stride_qh + row[:, None] * stride_qs + dimension[None, :]
+        output_ptr = output + batch_index * stride_ob + head_index * stride_oh + row[:, None] * stride_os + dimension[None, :]
+        key_base = K + batch_index * stride_kb + head_index * stride_kh
+        value_base = V + batch_index * stride_vb + head_index * stride_vh
+
+        query = tl.load(query_ptr, mask=row[:, None] < seq_length, other=0.0)
+        km = tl.load(K_mean + batch_index * stride_kmb + head_index * stride_kmh + dimension)
+        q_km_shift = tl.sum(query.to(tl.float32) * km[None, :], axis=1) * log2_scale
+
+        t_max = tl.load(Tail_max + row_id)
+        t_den = tl.load(Tail_den + row_id)
+        t_num = tl.load(Tail_num + row_id * head_dim + dimension)
+        running_max = tl.zeros([block_size], tl.float32) + t_max
+        running_sum = tl.zeros([block_size], tl.float32) + t_den
+        running_output = tl.zeros([block_size, head_dim], tl.float32) + t_num[None, :]
+
+        start_offset = tl.load(exact_offsets + row_id)
+        exact_count = tl.load(exact_counts + row_id)
+        for selection_index in tl.range(exact_count):
+            key_block_index = tl.load(exact_indices + start_offset + selection_index).to(tl.int64)
+            key_row = key_block_index * block_size + column
+            key_valid = key_row < seq_length
+            key = tl.load(key_base + key_row[None, :] * stride_ks + dimension[:, None], mask=key_valid[None, :], other=0.0)
+            logits = tl.dot(query, key) * log2_scale - q_km_shift[:, None]
+            logits = tl.where(key_valid[None, :], logits, -float("inf"))
+            value = tl.load(value_base + key_row[:, None] * stride_vs + dimension[None, :], mask=key_valid[:, None], other=0.0)
+            local_max = tl.max(logits, 1)
+            next_max = tl.maximum(running_max, local_max)
+            probabilities = tl.math.exp2(logits - next_max[:, None])
+            alpha = tl.math.exp2(running_max - next_max)
+            running_output = running_output * alpha[:, None] + tl.dot(probabilities.to(value.dtype), value)
+            running_sum = running_sum * alpha + tl.sum(probabilities, 1)
+            running_max = next_max
+
+        tl.store(output_ptr, (running_output / tl.maximum(running_sum, 1e-30)[:, None]).to(output.type.element_ty), mask=row[:, None] < seq_length)
+
+
+def _sol_sparse_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, config: MiniMaxH3SolAttentionConfig, layout: Any) -> torch.Tensor:
+    """Run BF16/FP16 Triton Sol-Attn directly on [B, H, S, D] views; return [B, S, H, D]."""
+    if triton is None:
+        raise RuntimeError("MiniMax H3 Sol requires Triton.")
+    q, k, v = (value if value.stride(-1) == 1 else value.contiguous() for value in (q, k, v))
+    batch, heads, sequence, head_dim = q.shape
+    block_size = config.block_size
+    n_blocks = triton.cdiv(sequence, block_size)
+
+    k_mean, tail_max, tail_den, tail_num, exact_offsets, exact_counts, exact_indices = _sol_route_and_tail(q, k, v, config, layout)
+    output = torch.empty((batch, sequence, heads, head_dim), dtype=q.dtype, device=q.device)
+    output_hnd = output.transpose(1, 2)
+
+    key = (block_size, head_dim)
+    ladder = (_SOL_TRITON_CHOSEN[key], ) if key in _SOL_TRITON_CHOSEN else SOL_TRITON_LAUNCH_LADDER[block_size]
+    last_error = None
+    log2_scale = (head_dim**-0.5) * _SOL_LOG2E
+    for num_warps, num_stages in ladder:
+        try:
+            _sol_attention_kernel[(n_blocks, batch * heads)](
+                q,
+                k,
+                v,
+                k_mean,
+                tail_max,
+                tail_den,
+                tail_num,
+                exact_offsets,
+                exact_counts,
+                exact_indices,
+                output,
+                heads,
+                sequence,
+                n_blocks,
+                *q.stride()[:3],
+                *k.stride()[:3],
+                *v.stride()[:3],
+                *k_mean.stride()[:2],
+                *output_hnd.stride()[:3],
+                log2_scale=log2_scale,
+                head_dim=head_dim,
+                block_size=block_size,
+                num_warps=num_warps,
+                num_stages=num_stages,
+            )
+        except triton.runtime.errors.OutOfResources as error:
+            last_error = error
+            continue
+        _SOL_TRITON_CHOSEN[key] = (num_warps, num_stages)
+        return output
+    raise last_error if last_error is not None else RuntimeError("MiniMax H3 Sol found no viable Triton launch configuration.")
+
+
+def _report_sol_fallback(state: dict[str, Any], reason: str, level: int = logging.INFO) -> None:
+    if reason in state["reported_fallbacks"]:
+        return
+    state["reported_fallbacks"].add(reason)
+    logging.getLogger(__name__).log(level, "MiniMax H3 Sol using dense attention: %s", reason)
+
+
+def _make_h3_sol_override(config: MiniMaxH3SolAttentionConfig, state: dict[str, Any]) -> Callable[..., torch.Tensor]:
+    """Return the Sol attention override with container_function support for dense handoff."""
+
+    def run(dense, q, k, v, heads, mask=None, skip_reshape=False, skip_output_reshape=False, **kwargs):
+        options = kwargs.get("transformer_options") or {}
+        current = options.get(MINIMAX_H3_SOL_STATE_KEY)
+        query = q.peek()
+        key_tensor = k.peek()
+        reason = None
+        if state.get("sparse_disabled_reason") is not None:
+            reason = state["sparse_disabled_reason"]
+        elif current is None:
+            reason = "Sol step state is unavailable"
+        elif current.get("dense", True):
+            reason = current.get("dense_reason", "this sampler step is outside the sparse window")
+        elif mask is not None:
+            reason = "the attention call has a mask"
+        elif not skip_reshape or query.ndim != 4 or query.shape[-1] != 128 or query.shape[2] != key_tensor.shape[2]:
+            reason = "the attention call is not MiniMax H3 packed self-attention"
+        elif query.dtype not in (torch.float16, torch.bfloat16):
+            reason = f"the attention dtype is {query.dtype}"
+        elif query.shape[2] < config.minimum_sequence_length:
+            reason = f"sequence length {query.shape[2]} is below {config.minimum_sequence_length}"
+        elif query.device.type != "cuda":
+            reason = "the attention call is not on CUDA"
+        batch, sequence = query.shape[0], query.shape[-2]
+        del query, key_tensor
+        if reason is not None:
+            _report_sol_fallback(state, reason)
+            return dense(q, k, v, heads, mask=mask, skip_reshape=skip_reshape, skip_output_reshape=skip_output_reshape, **kwargs)
+        try:
+            output = _sol_sparse_attention(q.peek(), k.peek(), v.peek(), config, options.get("minimax_h3_layout"))
+            return output.transpose(1, 2) if skip_output_reshape else output.reshape(batch, sequence, -1)
+        except Exception as error:
+            state["sparse_disabled_reason"] = f"the sparse kernel failed with {error.__class__.__name__}: {error}"
+            _report_sol_fallback(state, state["sparse_disabled_reason"], logging.WARNING)
+        return dense(q, k, v, heads, mask=mask, skip_reshape=skip_reshape, skip_output_reshape=skip_output_reshape, **kwargs)
+
+    def override(original, q, k, v, *args, **kwargs):
+        dense = state.get("dense_backend") or _attention_on_taken_tensors(original)
+        return run(dense, comfy.ldm.modules.attention.AttentionTensorContainer(q), comfy.ldm.modules.attention.AttentionTensorContainer(k), comfy.ldm.modules.attention.AttentionTensorContainer(v), *args, **kwargs)
+
+    def container_function(q, k, v, *args, **kwargs):
+        return run(state.get("dense_backend") or _optimized_attention_on_containers, q, k, v, *args, **kwargs)
+
+    override.container_function = container_function
+    return override
+
+
+class MiniMaxH3SolSamplingScope:
+
+    def __init__(self, state: dict[str, Any]):
+        self.state = state
+
+    def __call__(self, sample_fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        self.state["reported_fallbacks"].clear()
+        self.state["sparse_disabled_reason"] = None
+        try:
+            return sample_fn(*args, **kwargs)
+        finally:
+            self.state["reported_fallbacks"].clear()
+            self.state["sparse_disabled_reason"] = None
+
+
+def _make_h3_sol_wrapper(sigma_start: float, sigma_end: float, state: dict[str, Any]):
+
+    def wrapper(executor, x, timestep, context, transformer_options=None, **kwargs):
+        options = dict(transformer_options or {})
+        dense_reason = state.get("sparse_disabled_reason")
+        if dense_reason is None:
+            sigmas = options.get("sigmas")
+            if isinstance(sigmas, torch.Tensor) and sigmas.numel() > 0:
+                sigma = float(sigmas.flatten()[0].item())
+                if sigma > sigma_start or sigma < sigma_end:
+                    dense_reason = f"sigma {sigma:.4g} is outside [{sigma_end:.4g}, {sigma_start:.4g}]"
+        options[MINIMAX_H3_SOL_STATE_KEY] = {"dense": dense_reason is not None, "dense_reason": dense_reason}
+        if dense_reason is not None:
+            _report_sol_fallback(state, dense_reason)
+        return executor(x, timestep, context, options, **kwargs)
+
+    return wrapper
+
+
+def _patch_h3_sol_attention(model: Any, config: MiniMaxH3SolAttentionConfig) -> Any:
+    config.validate()
+    if triton is None:
+        raise RuntimeError("MiniMax H3 Sol requires Triton.")
+    patched = model.clone()
+    diffusion_model = patched.get_model_object("diffusion_model")
+    if not isinstance(diffusion_model, minimax_model.MiniMaxH3Model):
+        raise ValueError("MiniMax H3 Sol requires a MiniMax H3 diffusion model.")
+    if {block.attn.head_dim for block in diffusion_model.blocks} != {128}:
+        raise ValueError("MiniMax H3 Sol requires 128-dimensional attention heads.")
+
+    model_sampling = patched.get_model_object("model_sampling")
+    sigma_start = float(model_sampling.percent_to_sigma(config.start_percent))
+    sigma_end = float(model_sampling.percent_to_sigma(config.end_percent))
+
+    state = {"reported_fallbacks": set(), "sparse_disabled_reason": None, "dense_backend": _resolve_h3_sla_dense_backend(config.dense_backend)}
+    options = _ensure_transformer_options(patched)
+    options[UNIFIED_ATTENTION_OWNER_KEY] = "Sparse / MiniMax H3 Sol"
+    options["optimized_attention_override"] = _make_h3_sol_override(config, state)
+    patched.remove_wrappers_with_key(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, MINIMAX_H3_SOL_WRAPPER_KEY)
+    patched.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, MINIMAX_H3_SOL_WRAPPER_KEY, _make_h3_sol_wrapper(sigma_start, sigma_end, state))
+    patched.remove_wrappers_with_key(comfy.patcher_extension.WrappersMP.OUTER_SAMPLE, MINIMAX_H3_SOL_SAMPLING_SCOPE_KEY)
+    patched.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.OUTER_SAMPLE, MINIMAX_H3_SOL_SAMPLING_SCOPE_KEY, MiniMaxH3SolSamplingScope(state))
+    logging.getLogger(__name__).info(
+        "MiniMax H3 Sol installed: tau=%.2f, block_size=%d, start_percent=%.2f, end_percent=%.2f, sink_conditioning=%s, dense_backend=%s",
+        config.tau,
+        config.block_size,
+        config.start_percent,
+        config.end_percent,
+        config.sink_conditioning,
+        config.dense_backend,
+    )
+    return patched
+
+
+def _parse_spark_block_list(text: str) -> set[int]:
+    blocks: set[int] = set()
+    for part in re.findall(r"\d+\s*-\s*\d+|\d+", text or ""):
+        if "-" in part:
+            start, end = (int(value) for value in part.split("-", 1))
+            blocks.update(range(min(start, end), max(start, end) + 1))
+        else:
+            blocks.add(int(part))
+    return blocks
+
+
+def _load_comfy_kitchen():
+    try:
+        import comfy_kitchen
+    except ImportError:
+        return None
+    return comfy_kitchen
+
+
+def _is_amd_gpu() -> bool:
+    is_amd = getattr(comfy.model_management, "is_amd", None)
+    if callable(is_amd):
+        return bool(is_amd())
+    return getattr(torch.version, "hip", None) is not None
+
+
+def _pause_malloc_graph():
+    model_prefetch = getattr(comfy, "model_prefetch", None)
+    pause = getattr(model_prefetch, "pause_malloc_graph", None)
+    if callable(pause):
+        return pause()
+    return contextlib.nullcontext()
+
+
+def _hip_supports_spark_key_order(ck: Any) -> bool:
+    """Return False when a comfy-kitchen HIP backend predates PR 368 (key_order_from on HIP)."""
+    registry = getattr(ck, "registry", None)
+    get_constraints = getattr(registry, "get_constraints", None)
+    if callable(get_constraints):
+        try:
+            rules = get_constraints("hip", "sol_attn")
+        except Exception:
+            rules = None
+        if rules is not None:
+            call_rules = getattr(rules, "call_rules", ()) or ()
+            if any(getattr(rule, "__name__", "") == "sol_attn_no_row_order_call_rule" for rule in call_rules):
+                return False
+            return True
+    backends = getattr(ck, "backends", None)
+    hip_backend = getattr(backends, "hip", None) if backends is not None else None
+    if hip_backend is None:
+        return True
+    return hasattr(hip_backend, "sol_key_order")
+
+
+def _ensure_spark_aligned(tensor: torch.Tensor) -> torch.Tensor:
+    """Ensure 16-byte / 8-element stride alignment required by comfy-kitchen staging loads without copying aligned views."""
+    if tensor.stride(-1) != 1 or (tensor.data_ptr() % 16) != 0 or any(stride % 8 != 0 for stride in tensor.stride()[:-1]):
+        return tensor.contiguous()
+    return tensor
+
+
+def _spark_head_dim_available(ck: Any, device: Any, head_dim: int) -> bool:
+    """Check whether comfy-kitchen has a compiled Sol-Attn kernel for (device, head_dim).
+
+    Supports both pre-#392 builds (sol_attn_is_available(device), head_dim=128 only)
+    and #392/#398+ builds (sol_attn_is_available(device, head_dim=...)).
+    """
+    sol_attn_is_available = getattr(ck, "sol_attn_is_available", None)
+    if not callable(sol_attn_is_available):
+        return False
+    try:
+        params = inspect.signature(sol_attn_is_available).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "head_dim" in params:
+        return bool(sol_attn_is_available(device, head_dim=head_dim))
+    if head_dim != SPARK_ATTN_HEAD_DIM:
+        return False
+    return bool(sol_attn_is_available(device))
+
+
+def _spark_key_order_from(sink: tuple[int, int], tokens: int) -> int | None:
+    """Return 64-aligned key_order_from inside [0, tokens), or None when sinks cover the sequence."""
+    start = sink[1] * SPARK_ATTN_BLOCK_SIZE
+    return start if 0 <= start < tokens else None
+
+
+def _spark_chunked_rope_ineligible_reason(rope_freqs: torch.Tensor, head_dim: int, rope_split_half: bool) -> str | None:
+    """Validate comfy-kitchen #392 chunked RoPE alignment and split-half constraints before calling."""
+    if not rope_split_half and (head_dim // 32) % 2:
+        return f"chunked Spark-Attn head_dim {head_dim} requires split-half RoPE pairs"
+    if rope_freqs.ndim >= 3 and head_dim >= 16:
+        rot = int(rope_freqs.shape[-3]) * 2
+        step = head_dim // 16
+        if rot <= 0 or rot > head_dim or (step > 0 and rot % step != 0):
+            return f"chunked Spark-Attn rot_dim {rot} is not a multiple of {step} in (0, {head_dim}]"
+    return None
+
+
+def check_spark_attn_available(ck: Any = None, require_chunked: bool = False) -> tuple[bool, str | None]:
+    """Verify the installed comfy-kitchen wheel and GPU support Spark-Attn (key_order_from)."""
+    if ck is None:
+        ck = _load_comfy_kitchen()
+    if ck is None:
+        return False, "Sparse / Spark-Attn requires comfy-kitchen with Spark-Attn support, but comfy_kitchen is not installed."
+    sol_attn = getattr(ck, "sol_attn", None)
+    sol_attn_is_available = getattr(ck, "sol_attn_is_available", None)
+    if not callable(sol_attn) or not callable(sol_attn_is_available):
+        return False, "Your installed comfy-kitchen package is too old for Sparse / Spark-Attn. Update comfy-kitchen to a build that includes Spark-Attn (PR 367+)."
+    try:
+        sol_params = inspect.signature(sol_attn).parameters
+    except (TypeError, ValueError):
+        sol_params = {}
+    if "key_order_from" not in sol_params:
+        return False, "Your installed comfy-kitchen package does not include Spark-Attn (missing key_order_from on sol_attn). Update comfy-kitchen to PR 367+."
+    if _is_amd_gpu() and not _hip_supports_spark_key_order(ck):
+        return False, "Your installed comfy-kitchen package does not include AMD/ROCm Spark-Attn key grouping. Update comfy-kitchen to PR 368+."
+    if require_chunked:
+        sol_chunked = getattr(ck, "sol_attn_chunked", None)
+        if not callable(sol_chunked):
+            return False, "Your installed comfy-kitchen package does not include sol_attn_chunked for Spark-Attn."
+        try:
+            chunked_params = inspect.signature(sol_chunked).parameters
+        except (TypeError, ValueError):
+            chunked_params = {}
+        if "key_order_from" not in chunked_params:
+            return False, "Your installed comfy-kitchen package does not include Spark-Attn chunked support (missing key_order_from on sol_attn_chunked)."
+    device = comfy.model_management.get_torch_device()
+    if getattr(device, "type", None) != "cuda":
+        return False, "Sparse / Spark-Attn requires a supported CUDA or AMD ROCm GPU."
+    if not sol_attn_is_available(device):
+        return False, "No compiled comfy-kitchen Spark-Attn kernel is available for this GPU."
+    return True, None
+
+
+class _SparkAttnRuntime:
+    """Per-patched-model runtime state for Spark-Attn; reset on sampling cleanup."""
+
+    def __init__(self, config: SparkAttentionConfig, sigma_start: float, sigma_end: float, dense_backend: Callable[..., torch.Tensor] | None):
+        self.config = config
+        self.topk_ratio = float(config.keep_percent) / 100.0
+        self.sigma_start = sigma_start
+        self.sigma_end = sigma_end
+        self.min_tokens = int(config.min_tokens)
+        self.dense_blocks = _parse_spark_block_list(config.dense_blocks)
+        self.sink_conditioning = config.sink_conditioning
+        self.dense_backend = dense_backend
+        self.reset()
+
+    def reset(self) -> None:
+        self.pooled: dict[Any, tuple[torch.Tensor, torch.Tensor]] = {}
+        self.reported_fallbacks: set[str] = set()
+        self.reported_active: set[str] = set()
+        self.sparse_disabled_reason: str | None = None
+
+    def report_active_once(self, path: str, tokens: int) -> None:
+        key = f"{path}:{tokens}"
+        if key in self.reported_active:
+            return
+        self.reported_active.add(key)
+        logging.getLogger(__name__).info("Spark-Attn active (%s): %d tokens, keep=%.1f%%.", path, tokens, self.config.keep_percent)
+
+    def report_once(self, reason: str, level: int = logging.WARNING) -> None:
+        if reason in self.reported_fallbacks:
+            return
+        self.reported_fallbacks.add(reason)
+        logging.getLogger(__name__).log(level, "Spark-Attn falling back to dense (%s): %s.", self.config.dense_backend, reason)
+
+    def dense_reason(self, transformer_options: dict[str, Any], tokens: int, block_index: Any) -> str | None:
+        if self.sparse_disabled_reason is not None:
+            return self.sparse_disabled_reason
+        sigmas = transformer_options.get("sigmas")
+        if isinstance(sigmas, torch.Tensor) and sigmas.numel() > 0:
+            sigma = float(sigmas.flatten()[0].item())
+            if sigma > self.sigma_start or sigma < self.sigma_end:
+                return f"sigma {sigma:.4g} is outside [{self.sigma_end:.4g}, {self.sigma_start:.4g}]"
+        if tokens < self.min_tokens:
+            return f"sequence length {tokens} is below min_tokens {self.min_tokens}"
+        if self.dense_blocks and block_index is not None and block_index in self.dense_blocks:
+            return f"block {block_index} is in dense_blocks"
+        return None
+
+    def sinks(self, transformer_options: dict[str, Any], tokens: int) -> tuple[tuple[int, int], tuple[int, int]]:
+        if self.sink_conditioning == "off":
+            return (0, 0), (0, 0)
+        layout = transformer_options.get("minimax_h3_layout")
+        if layout is None or getattr(layout, "seq_len", None) != tokens:
+            return (0, 0), (0, 0)
+        video = next(((start, stop) for start, stop, kind in getattr(layout, "segments", ()) if kind == "video"), None)
+        if video is None or video[0] <= 0:
+            return (0, 0), (0, 0)
+        blocks = (0, (video[0] + SPARK_ATTN_BLOCK_SIZE - 1) // SPARK_ATTN_BLOCK_SIZE)
+        if self.sink_conditioning != "exact_kv_and_rows":
+            return blocks, (0, 0)
+        return blocks, blocks
+
+    def sol_attn_chunked(self, ck: Any, key: Any, chunks: Any, n: int, heads: int, freqs: torch.Tensor, qk_norm_weights: tuple[torch.Tensor, torch.Tensor], **kwargs: Any) -> torch.Tensor:
+        head_dim = int(qk_norm_weights[0].shape[-1])
+        pooled = self.pooled.get(key)
+        first = pooled is None or pooled[0].device != freqs.device or pooled[0].shape != (heads, head_dim)
+        if first:
+            with _pause_malloc_graph():
+                pooled = (
+                    torch.empty((heads, head_dim), dtype=torch.float32, device=freqs.device),
+                    torch.empty((heads, head_dim), dtype=torch.float32, device=freqs.device),
+                )
+        out, kmean, vscale = ck.sol_attn_chunked(
+            chunks,
+            n,
+            heads,
+            freqs,
+            qk_norm_weights,
+            kmean=None if first else pooled[0],
+            vscale=None if first else pooled[1],
+            tau=1.3,
+            topk_ratio=self.topk_ratio,
+            token_aug=0,
+            **kwargs,
+        )
+        pooled[0].copy_(kmean)
+        pooled[1].copy_(vscale)
+        self.pooled[key] = pooled
+        return out
+
+
+def _spark_ineligible_reason(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, dim_head: int, ck: Any) -> str | None:
+    if q.shape[1] <= 0:
+        return "empty attention sequence"
+    if q.device.type != "cuda":
+        return "attention tensors are not on a CUDA/ROCm GPU"
+    if not _spark_head_dim_available(ck, q.device, dim_head):
+        return f"no compiled comfy-kitchen Spark-Attn kernel for this GPU at head_dim={dim_head}"
+    if q.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        return f"unsupported dtype {q.dtype}"
+    if q.shape != k.shape or q.shape != v.shape:
+        return "cross-attention or mismatched Q/K/V shapes"
+    if k.dtype != q.dtype or v.dtype != q.dtype:
+        return f"mixed dtypes {q.dtype}/{k.dtype}/{v.dtype}"
+    return None
+
+
+def _make_spark_attn_override(runtime: _SparkAttnRuntime, ck: Any) -> Callable[..., torch.Tensor]:
+    """Return Spark-Attn override supporting both raw tensors and AttentionTensorContainer."""
+
+    def run(dense, q, k, v, heads, mask=None, attn_precision=None, skip_reshape=False, skip_output_reshape=False, **kwargs):
+        options = kwargs.get("transformer_options") or {}
+        if mask is not None:
+            runtime.report_once("attention mask is present")
+            return dense(q, k, v, heads, mask=mask, attn_precision=attn_precision, skip_reshape=skip_reshape, skip_output_reshape=skip_output_reshape, **kwargs)
+        qt = q.peek()
+        tokens = qt.shape[2] if skip_reshape else qt.shape[1]
+        reason = runtime.dense_reason(options, tokens, options.get("block_index"))
+        if reason is not None:
+            runtime.report_once(reason)
+            return dense(q, k, v, heads, mask=mask, attn_precision=attn_precision, skip_reshape=skip_reshape, skip_output_reshape=skip_output_reshape, **kwargs)
+        kt = k.peek()
+        vt = v.peek()
+        if skip_reshape:
+            batch, _, _, dim_head = qt.shape
+            qs, ks, vs = qt.transpose(1, 2), kt.transpose(1, 2), vt.transpose(1, 2)
+        else:
+            batch, _, hidden = qt.shape
+            dim_head = hidden // heads
+            qs, ks, vs = qt.reshape(batch, -1, heads, dim_head), kt.reshape(batch, -1, heads, dim_head), vt.reshape(batch, -1, heads, dim_head)
+        orig_dtype = qt.dtype
+        del qt, kt, vt
+        reason = _spark_ineligible_reason(qs, ks, vs, dim_head, ck)
+        if reason is not None:
+            runtime.report_once(reason)
+            return dense(q, k, v, heads, mask=mask, attn_precision=attn_precision, skip_reshape=skip_reshape, skip_output_reshape=skip_output_reshape, **kwargs)
+        sink, sink_q = runtime.sinks(options, tokens)
+        if orig_dtype == torch.float32:
+            qs, ks, vs = qs.to(torch.bfloat16), ks.to(torch.bfloat16), vs.to(torch.bfloat16)
+        qs, ks, vs = _ensure_spark_aligned(qs), _ensure_spark_aligned(ks), _ensure_spark_aligned(vs)
+        try:
+            out = ck.sol_attn(
+                qs,
+                ks,
+                vs,
+                tau=1.3,
+                scale=kwargs.get("scale"),
+                sink_blocks=list(sink),
+                sink_q=list(sink_q),
+                topk_ratio=runtime.topk_ratio,
+                token_aug=0,
+                key_order_from=_spark_key_order_from(sink, tokens),
+            ).to(orig_dtype)
+            runtime.report_active_once("standard", tokens)
+            return out.transpose(1, 2) if skip_output_reshape else out.reshape(batch, -1, heads * dim_head)
+        except (ValueError, NotImplementedError) as error:
+            runtime.report_once(f"Spark-Attn ineligible for call ({error.__class__.__name__}: {error})", logging.WARNING)
+            return dense(q, k, v, heads, mask=mask, attn_precision=attn_precision, skip_reshape=skip_reshape, skip_output_reshape=skip_output_reshape, **kwargs)
+        except Exception as error:
+            runtime.sparse_disabled_reason = f"Spark-Attn kernel failed with {error.__class__.__name__}: {error}"
+            runtime.report_once(runtime.sparse_disabled_reason, logging.WARNING)
+            return dense(q, k, v, heads, mask=mask, attn_precision=attn_precision, skip_reshape=skip_reshape, skip_output_reshape=skip_output_reshape, **kwargs)
+
+    def override(original, q, k, v, *args, **kwargs):
+        dense = runtime.dense_backend or _attention_on_taken_tensors(original)
+        return run(
+            dense,
+            comfy.ldm.modules.attention.AttentionTensorContainer(q),
+            comfy.ldm.modules.attention.AttentionTensorContainer(k),
+            comfy.ldm.modules.attention.AttentionTensorContainer(v),
+            *args,
+            **kwargs,
+        )
+
+    def container_function(q, k, v, *args, **kwargs):
+        return run(runtime.dense_backend or _optimized_attention_on_containers, q, k, v, *args, **kwargs)
+
+    override.container_function = container_function
+    return override
+
+
+def _make_spark_h3_block_patch(block: Any, block_index: int, runtime: _SparkAttnRuntime, ck: Any):
+
+    def attention(h: torch.Tensor, rope_freqs: torch.Tensor | None = None, transformer_options: dict[str, Any] | None = None) -> torch.Tensor:
+        options = transformer_options or {}
+        attn = block.attn
+        n_tokens = h.shape[0]
+        heads, head_dim = attn.heads, attn.head_dim
+        qw = comfy.model_management.cast_to(attn.q_norm.weight, device=h.device)
+        kw = comfy.model_management.cast_to(attn.k_norm.weight, device=h.device)
+        sink, sink_q = runtime.sinks(options, n_tokens)
+        key = (block_index, n_tokens, tuple(options.get("uuids", ())))
+
+        def chunks():
+            for start in range(0, n_tokens, SPARK_ATTN_PRODUCER_CHUNK):
+                yield attn.qkv_proj(h[start:start + SPARK_ATTN_PRODUCER_CHUNK])
+
+        try:
+            out = runtime.sol_attn_chunked(
+                ck,
+                key,
+                chunks,
+                n_tokens,
+                heads,
+                rope_freqs,
+                (qw, kw),
+                sink_blocks=list(sink),
+                sink_q=list(sink_q),
+                rope_eps=attn.q_norm.eps,
+                key_order_from=_spark_key_order_from(sink, n_tokens),
+            )
+            runtime.report_active_once("chunked_h3", n_tokens)
+            return attn.out_proj(out.view(n_tokens, heads * head_dim))
+        except (ValueError, NotImplementedError) as error:
+            runtime.report_once(f"Spark-Attn chunked ineligible for call ({error.__class__.__name__}: {error})", logging.WARNING)
+            return attn(h, rope_freqs=rope_freqs, transformer_options=options)
+        except Exception as error:
+            runtime.sparse_disabled_reason = f"Spark-Attn chunked kernel failed with {error.__class__.__name__}: {error}"
+            runtime.report_once(runtime.sparse_disabled_reason, logging.WARNING)
+            return attn(h, rope_freqs=rope_freqs, transformer_options=options)
+
+    def block_patch(args: dict[str, Any], extra: dict[str, Any]):
+        x = args["img"]
+        rope_freqs = args.get("rope_freqs")
+        options = args.get("transformer_options") or {}
+        attn = block.attn
+        reason = None
+        if x.shape[0] <= 0:
+            reason = "empty attention sequence"
+        elif rope_freqs is None:
+            reason = "MiniMax H3 chunked path missing rope_freqs"
+        elif x.dtype not in (torch.bfloat16, torch.float16):
+            reason = f"MiniMax H3 chunked path requires bfloat16 or float16 (got {x.dtype})"
+        elif x.device.type != "cuda":
+            reason = "attention tensors are not on a CUDA/ROCm GPU"
+        elif attn.q_norm.weight.numel() != attn.head_dim or attn.k_norm.weight.numel() != attn.head_dim:
+            reason = f"chunked QK norm weight size does not match head_dim={attn.head_dim}"
+        else:
+            reason = runtime.dense_reason(options, x.shape[0], block_index)
+            if reason is None and not _spark_head_dim_available(ck, x.device, attn.head_dim):
+                reason = f"no compiled comfy-kitchen Spark-Attn kernel for this GPU at head_dim={attn.head_dim}"
+            if reason is None:
+                reason = _spark_chunked_rope_ineligible_reason(rope_freqs, attn.head_dim, rope_split_half=True)
+        if reason is None:
+            args = {**args, "attention": attention}
+        else:
+            runtime.report_once(reason)
+        return extra["original_block"](args)
+
+    return block_patch
+
+
+def _make_spark_chunked_override(runtime: _SparkAttnRuntime, ck: Any):
+
+    def override(qkv_chunks, heads, pe, q_scale, k_scale, eps, transformer_options):
+        n = pe.shape[2]
+        head_dim = int(q_scale.shape[-1])
+        reason = runtime.dense_reason(transformer_options, n, transformer_options.get("block_index"))
+        if reason is None and n <= 0:
+            reason = "empty attention sequence"
+        elif reason is None and pe.device.type != "cuda":
+            reason = "attention tensors are not on a CUDA/ROCm GPU"
+        elif reason is None and q_scale.dtype not in (torch.bfloat16, torch.float16):
+            reason = f"unsupported chunked dtype {q_scale.dtype}"
+        elif reason is None and (q_scale.numel() != head_dim or k_scale.numel() != head_dim):
+            reason = f"chunked QK norm weight size does not match head_dim={head_dim}"
+        elif reason is None and not _spark_head_dim_available(ck, pe.device, head_dim):
+            reason = f"no compiled comfy-kitchen Spark-Attn kernel for this GPU at head_dim={head_dim}"
+        elif reason is None:
+            reason = _spark_chunked_rope_ineligible_reason(pe, head_dim, rope_split_half=False)
+        if reason is not None:
+            runtime.report_once(reason)
+            return None
+        key = (transformer_options.get("block_type"), transformer_options.get("block_index"), n, tuple(transformer_options.get("uuids", ())))
+        try:
+            out = runtime.sol_attn_chunked(
+                ck,
+                key,
+                lambda: qkv_chunks(SPARK_ATTN_PRODUCER_CHUNK),
+                n,
+                heads,
+                pe,
+                (q_scale, k_scale),
+                rope_eps=eps,
+                rope_split_half=False,
+                key_order_from=0,
+            )
+            runtime.report_active_once("chunked", n)
+            return out.view(1, n, heads * head_dim)
+        except (ValueError, NotImplementedError) as error:
+            runtime.report_once(f"Spark-Attn chunked ineligible for call ({error.__class__.__name__}: {error})", logging.WARNING)
+            return None
+        except Exception as error:
+            runtime.sparse_disabled_reason = f"Spark-Attn chunked kernel failed with {error.__class__.__name__}: {error}"
+            runtime.report_once(runtime.sparse_disabled_reason, logging.WARNING)
+            return None
+
+    return override
+
+
+class _SparkAttnSamplingScope:
+
+    def __init__(self, runtime: _SparkAttnRuntime):
+        self.runtime = runtime
+
+    def __call__(self, sample_fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        self.runtime.reset()
+        try:
+            return sample_fn(*args, **kwargs)
+        finally:
+            self.runtime.reset()
+
+
+def _patch_spark_attention(model: Any, config: SparkAttentionConfig) -> Any:
+    config.validate()
+    ck = _load_comfy_kitchen()
+    available, reason = check_spark_attn_available(ck=ck)
+    if not available:
+        raise RuntimeError(reason)
+
+    patched = model.clone()
+    model_sampling = patched.get_model_object("model_sampling")
+    sigma_start = float(model_sampling.percent_to_sigma(config.start_percent))
+    sigma_end = float(model_sampling.percent_to_sigma(config.end_percent))
+
+    dense_backend = _resolve_h3_sla_dense_backend(config.dense_backend)
+    runtime = _SparkAttnRuntime(config=config, sigma_start=sigma_start, sigma_end=sigma_end, dense_backend=dense_backend)
+    options = _ensure_transformer_options(patched)
+    options[UNIFIED_ATTENTION_OWNER_KEY] = "Sparse / Spark-Attn"
+    options["optimized_attention_override"] = _make_spark_attn_override(runtime, ck)
+
+    if hasattr(patched, "add_callback_with_key") and hasattr(comfy.patcher_extension, "CallbacksMP"):
+        patched.add_callback_with_key(comfy.patcher_extension.CallbacksMP.ON_CLEANUP, SPARK_ATTN_CALLBACK_KEY, lambda _mp: runtime.reset())
+    if hasattr(patched, "remove_wrappers_with_key") and hasattr(patched, "add_wrapper_with_key"):
+        patched.remove_wrappers_with_key(comfy.patcher_extension.WrappersMP.OUTER_SAMPLE, SPARK_ATTN_CALLBACK_KEY)
+        patched.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.OUTER_SAMPLE, SPARK_ATTN_CALLBACK_KEY, _SparkAttnSamplingScope(runtime))
+
+    chunked_available, _ = check_spark_attn_available(ck=ck, require_chunked=True)
+    if chunked_available:
+        diffusion_model = patched.get_model_object("diffusion_model")
+        if isinstance(diffusion_model, minimax_model.MiniMaxH3Model) and hasattr(patched, "set_model_patch_replace"):
+            for index, block in enumerate(diffusion_model.blocks):
+                patched.set_model_patch_replace(_make_spark_h3_block_patch(block, index, runtime, ck), "dit", "double_block", index)
+        else:
+            options["chunked_attention_override"] = _make_spark_chunked_override(runtime, ck)
+
+    logging.getLogger(__name__).info(
+        "Spark-Attn installed: keep_percent=%.1f, start_percent=%.2f, end_percent=%.2f, min_tokens=%d, dense_blocks=%r, sink_conditioning=%s, dense_backend=%s",
+        config.keep_percent,
+        config.start_percent,
+        config.end_percent,
+        config.min_tokens,
+        config.dense_blocks,
+        config.sink_conditioning,
+        config.dense_backend,
+    )
+    return patched
+
+
 def patch_unified_attention_model(model: Any, attention_mode: dict[str, Any]) -> Any:
     mode = attention_mode.get("attention_mode")
     if mode not in UNIFIED_ATTENTION_MODES:
         raise ValueError("Choose a supported attention mode.")
     if mode == "disabled":
         return model
+    if mode == "Sparse / Spark-Attn":
+        config = SparkAttentionConfig(
+            keep_percent=attention_mode.get("keep_percent", 20.0),
+            start_percent=attention_mode.get("start_percent", 0.0),
+            end_percent=attention_mode.get("end_percent", 1.0),
+            min_tokens=attention_mode.get("min_tokens", 0),
+            dense_blocks=attention_mode.get("dense_blocks", ""),
+            sink_conditioning=attention_mode.get("sink_conditioning", "exact_kv_and_rows"),
+            dense_backend=attention_mode.get("dense_backend", "pytorch"),
+        )
+        return _patch_spark_attention(model, config)
     if mode == "Sparse / MiniMax H3 Radial":
         config = attention_mode.get("minimax_h3_radial_config")
         if not isinstance(config, MiniMaxH3RadialAttentionConfig):
@@ -2237,11 +3233,34 @@ def patch_unified_attention_model(model: Any, attention_mode: dict[str, Any]) ->
             dense_backend=attention_mode.get("dense_backend", "comfy_kitchen"),
         )
         return _patch_h3_sla_attention(model, config)
+    if mode == "Sparse / MiniMax H3 Sol":
+        config = MiniMaxH3SolAttentionConfig(
+            tau=attention_mode.get("tau", 1.3),
+            block_size=attention_mode.get("block_size", 64),
+            start_percent=attention_mode.get("start_percent", 0.0),
+            end_percent=attention_mode.get("end_percent", 1.0),
+            sink_conditioning=attention_mode.get("sink_conditioning", "exact_kv_and_rows"),
+            dense_backend=attention_mode.get("dense_backend", "auto"),
+        )
+        return _patch_h3_sol_attention(model, config)
 
     patched = model.clone()
     options = _ensure_transformer_options(patched)
     options[UNIFIED_ATTENTION_OWNER_KEY] = mode
-    if mode == "FlashAttention":
+    if mode == "ComfyKitchen":
+        attention_function = comfy.ldm.modules.attention.get_attention_function("comfy_kitchen_int8", None)
+        if attention_function is None:
+            logging.warning("Attention backend 'comfy_kitchen_int8' is unavailable; using PyTorch attention.")
+            attention_function = comfy.ldm.modules.attention.get_attention_function("pytorch")
+        if hasattr(patched, "set_model_optimized_attention"):
+            patched.set_model_optimized_attention(attention_function)
+        else:
+            override = _call_attention_function(attention_function)
+            container_fn = getattr(attention_function, "container_function", None)
+            if container_fn is not None:
+                override.container_function = container_fn
+            options["optimized_attention_override"] = override
+    elif mode == "FlashAttention":
         options["optimized_attention_override"] = _call_attention_function(_make_flash_backend(bool(attention_mode.get("allow_compile", False)), _model_compute_dtype(patched)))
     elif mode == "SageAttention":
         h3_memory_optimizations = bool(attention_mode.get("h3_memory_optimizations", False))
@@ -2511,12 +3530,12 @@ def _krea2_nag_attn1_output_patch(out_pos, extra_options):
     v_neg_c = comfy.ldm.modules.attention.AttentionTensorContainer(v_neg)
     out_neg = comfy.ldm.modules.attention.optimized_attention_masked(q_neg_c, k_neg_c, v_neg_c, heads, mask=neg_mask, skip_reshape=True, preferred_attention=preferred_attention, transformer_options=extra_options)
 
-    z_img_pos = out_pos[:, l_pos : l_pos + img_tokens, :]
-    z_img_neg = out_neg[:, l_neg : l_neg + img_tokens, :]
+    z_img_pos = out_pos[:, l_pos:l_pos + img_tokens, :]
+    z_img_neg = out_neg[:, l_neg:l_neg + img_tokens, :]
     z_img_nag = apply_nag_guidance(z_img_pos, z_img_neg, nag_scale=state["nag_scale"], nag_tau=state["nag_tau"], nag_alpha=state["nag_alpha"], heads=heads)
 
     if ref_total > 0:
-        return torch.cat((out_pos[:, :l_pos, :], z_img_nag, out_neg[:, :l_neg, :], out_pos[:, l_pos + img_tokens :, :]), dim=1)
+        return torch.cat((out_pos[:, :l_pos, :], z_img_nag, out_neg[:, :l_neg, :], out_pos[:, l_pos + img_tokens:, :]), dim=1)
     return torch.cat((out_pos[:, :l_pos, :], z_img_nag, out_neg[:, :l_neg, :]), dim=1)
 
 
@@ -2789,7 +3808,7 @@ def _prepare_moss_mask(mask: torch.Tensor | None, batch_size: int, target_h: int
         m = m.expand(int(batch_size), -1, -1, -1)
     elif m.shape[0] != int(batch_size):
         repeats = (int(batch_size) + m.shape[0] - 1) // m.shape[0]
-        m = m.repeat(repeats, 1, 1, 1)[: int(batch_size)]
+        m = m.repeat(repeats, 1, 1, 1)[:int(batch_size)]
     return m.clamp(0.0, 1.0).to(dtype=dtype)
 
 
@@ -2811,7 +3830,7 @@ def _unpack_reference_latents_list(raw_refs: Sequence[torch.Tensor], target_batc
             resolved.append(t.contiguous())
         elif t.shape[0] > 1:
             for idx in range(t.shape[0]):
-                single = t[idx : idx + 1]
+                single = t[idx:idx + 1]
                 if target_batch > 1:
                     single = single.expand(target_batch, -1, -1, -1).contiguous()
                 resolved.append(single)
@@ -2885,6 +3904,7 @@ def _moss_ffn_residual(block: Any, x: torch.Tensor, scale_f: torch.Tensor, shift
 
 
 class MOSSImageEditExecutionState:
+
     def __init__(self) -> None:
         self.step: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar("moss_image_edit_step", default=None)
         self.sampler_latent_image: torch.Tensor | None = None
@@ -2971,7 +3991,7 @@ def _extract_sigma_tensor(sigma_source: Any, batch_size: int, device: torch.devi
     elif isinstance(sigma_source, (int, float)):
         s = torch.tensor([float(sigma_source)], device=device, dtype=torch.float32)
     else:
-        s = torch.ones((1,), device=device, dtype=torch.float32)
+        s = torch.ones((1, ), device=device, dtype=torch.float32)
     if torch.any(s > 1.5):
         s = s / 1000.0
     if s.shape[0] == 1 and batch_size > 1:
@@ -3123,7 +4143,7 @@ def _make_moss_edit_diffusion_wrapper(
         can_run_ref_kv = float(strength) > 0.0 and hasattr(diffusion_model, "layers") and hasattr(diffusion_model, "video_embedder") and hasattr(diffusion_model, "time_embedding") and hasattr(diffusion_model, "shared_block_modulation")
         step_state: dict[str, Any] | None = None
         if can_run_ref_kv:
-            t_zero = torch.zeros((bsz,), device=device, dtype=torch.float32)
+            t_zero = torch.zeros((bsz, ), device=device, dtype=torch.float32)
             if moss_image_model is not None and hasattr(moss_image_model, "timestep_embedding"):
                 t_emb = moss_image_model.timestep_embedding(t_zero, 256).to(dtype)
             else:
@@ -3148,7 +4168,7 @@ def _make_moss_edit_diffusion_wrapper(
                 per_flag = bsz // len(cond_flags)
                 for flag_idx, flag in enumerate(cond_flags):
                     if int(flag) == 1:
-                        blend_per_batch[flag_idx * per_flag : (flag_idx + 1) * per_flag] = base_blend * 0.35
+                        blend_per_batch[flag_idx * per_flag:(flag_idx + 1) * per_flag] = base_blend * 0.35
 
             effective_blend = blend_per_batch
             if attn_spatial_mask is not None and attn_spatial_mask.shape[1] == visual_tokens:
@@ -3371,6 +4391,7 @@ def patch_moss_image_edit_model(
 
 
 class Krea2CachedTextFusion(torch.nn.Module):
+
     def __init__(self, original_txtfusion: Any) -> None:
         super().__init__()
         self.original = original_txtfusion
@@ -3390,6 +4411,7 @@ class Krea2CachedTextFusion(torch.nn.Module):
 
 
 class Krea2EditExecutionState:
+
     def __init__(self, ref_position: str = "aligned (trained)", ref_position_a: str = "aligned (trained)", ref_boost: float = 1.0, ref_boost_a: float = 1.0, boost_mode: str = "Fast / Key Scaling (FlashAttention)", cached_txtfusion: Krea2CachedTextFusion | None = None) -> None:
         self.ref_position = ref_position
         self.ref_position_a = ref_position_a
@@ -3513,6 +4535,7 @@ def _make_krea2_edit_attn_forward(original_attn_forward: Callable[..., torch.Ten
 
 
 class Krea2EditSamplingScope:
+
     def __init__(self, exec_state: Krea2EditExecutionState) -> None:
         self.exec_state = exec_state
 
@@ -3629,6 +4652,19 @@ def patch_krea2_edit_model(
     return patched
 
 
+try:
+    import comfy.context_windows as _comfy_context_windows
+    H3_CONTEXT_FUSE_METHODS = tuple(_comfy_context_windows.ContextFuseMethods.LIST_STATIC)
+except Exception:
+    H3_CONTEXT_FUSE_METHODS = ("pyramid", "relative", "flat", "overlap-linear")
+
+try:
+    import nodes as _comfy_nodes
+    H3_CONTEXT_MAX_FRAMES = int(getattr(_comfy_nodes, "MAX_RESOLUTION", 16384))
+except Exception:
+    H3_CONTEXT_MAX_FRAMES = 16384
+
+
 def parse_h3_context_frames(option: Any, default: int) -> int:
     """Extract integer frame count from option string or numeric value."""
     if isinstance(option, (int, float)):
@@ -3637,33 +4673,485 @@ def parse_h3_context_frames(option: Any, default: int) -> int:
     return int(match.group()) if match else default
 
 
-def patch_minimax_h3_context_windows(model: Any, window_size: Any = "124 frames (~5.2s - Standard)", overlap: Any = "39 frames (~1.6s - Standard)", blend_profile: str = "pyramid", freenoise: bool = True) -> Any:
+def _h3_frames_to_video_latents(frames: int) -> int:
+    return h3_frames_to_video_latents(frames)
+
+
+def build_minimax_h3_context_config(
+    context_length: Any = 124,
+    context_overlap: Any = 5,
+    fuse_method: str = "pyramid",
+    freenoise: bool = True,
+    split_conds_to_windows: bool = False,
+    sequential_steps: int = 0,
+    carry_frames: Any = 5,
+    slice_ref_video: bool = True,
+    enabled: bool = True,
+) -> dict[str, Any]:
+    disabled_by_len = str(context_length).strip().lower().startswith("disable") or (isinstance(context_length, (int, float)) and not isinstance(context_length, bool) and int(context_length) <= 0)
+    w_frames = h3_snap_frame_count(max(22, parse_h3_context_frames(context_length, 124)))
+    ov_frames = h3_snap_frame_count(max(5, parse_h3_context_frames(context_overlap, 5)))
+    c_frames = h3_snap_frame_count(max(5, parse_h3_context_frames(carry_frames, 5)))
+    ctx_len = h3_frames_to_video_latents(w_frames)
+    ctx_ov = min(h3_frames_to_video_latents(ov_frames), max(0, ctx_len - 5))
+    clamped_ov_frames = 5 if ctx_ov <= 2 else ((ctx_ov - 2) // 5) * 17 + 5
+    return {
+        "enabled": bool(enabled) and not disabled_by_len,
+        "context_length": w_frames,
+        "context_overlap": clamped_ov_frames,
+        "context_length_latents": ctx_len,
+        "context_overlap_latents": ctx_ov,
+        "fuse_method": str(fuse_method).strip().lower(),
+        "freenoise": bool(freenoise),
+        "split_conds_to_windows": bool(split_conds_to_windows),
+        "sequential_steps": max(0, int(sequential_steps or 0)),
+        "carry_frames": c_frames,
+        "slice_ref_video": bool(slice_ref_video),
+        "rezero_timestamps": True,
+        "preserve_subject_anchors": True,
+    }
+
+
+def _slice_window_tensor(window: Any, tensor: torch.Tensor) -> torch.Tensor:
+    idxs = window.index_list
+    if idxs and idxs[-1] - idxs[0] + 1 == len(idxs) and idxs == list(range(idxs[0], idxs[-1] + 1)):
+        return tensor.narrow(window.dim, idxs[0], len(idxs))
+    return tensor.index_select(window.dim, torch.tensor(idxs, device=tensor.device, dtype=torch.long))
+
+
+def _slice_ref_prune_mask_for_window(blk: dict[str, Any], window: Any) -> bool:
+    """Slice a 3D [T_full, H_tok, W_tok] reference token keep mask to match a temporally sliced context window."""
+    info = blk.get("uc_ref_prune")
+    if not isinstance(info, dict):
+        return False
+    keep = info.get("keep")
+    if not (torch.is_tensor(keep) and keep.ndim == 3 and keep.shape[0] == window.total_frames and len(window.index_list) < window.total_frames):
+        return False
+    idxs = window.index_list
+    if idxs and idxs[-1] - idxs[0] + 1 == len(idxs) and idxs == list(range(idxs[0], idxs[-1] + 1)):
+        sliced_keep = keep.narrow(0, idxs[0], len(idxs)).clone()
+    else:
+        sliced_keep = keep.index_select(0, torch.tensor(idxs, dtype=torch.long, device=keep.device)).clone()
+    if not sliced_keep.any():
+        sliced_keep.view(-1)[0] = True
+    blk["uc_ref_prune"] = {**info, "keep": sliced_keep}
+    return True
+
+
+def _slice_h3_ref_videos_for_window(payload: dict[str, Any], window: Any, model: Any) -> dict[str, Any] | None:
+    refs_in = payload.get("refs")
+    if not refs_in or len(window.index_list) >= window.total_frames:
+        return None
+    if not any(blk.get("kind") in ("video", "video_audio") and blk.get("latent_t") == window.total_frames for blk in refs_in):
+        return None
+    modality_windows = getattr(window, "modality_windows", None)
+    audio_window = modality_windows.get(1) if isinstance(modality_windows, dict) else None
+    refs_out = []
+    for blk in refs_in:
+        if blk.get("kind") in ("video", "video_audio") and blk.get("latent_t") == window.total_frames:
+            sliced_latent = _slice_window_tensor(window, blk["latent"])
+            updated = dict(blk, latent=sliced_latent, latent_t=sliced_latent.shape[2])
+            if updated.get("ref_audio_t") and updated.get("audio_latent") is not None:
+                if audio_window is not None and getattr(audio_window, "index_list", None):
+                    a0, a1 = audio_window.index_list[0], audio_window.index_list[-1] + 1
+                    sliced_audio = updated["audio_latent"][..., a0:a1]
+                    updated.update(audio_latent=sliced_audio if sliced_audio.shape[-1] else None, ref_audio_t=sliced_audio.shape[-1])
+                elif window.total_frames > 0:
+                    total_a = updated["audio_latent"].shape[-1]
+                    a0 = round(window.index_list[0] * total_a / window.total_frames)
+                    a1 = round((window.index_list[-1] + 1) * total_a / window.total_frames)
+                    sliced_audio = updated["audio_latent"][..., a0:a1]
+                    updated.update(audio_latent=sliced_audio if sliced_audio.shape[-1] else None, ref_audio_t=sliced_audio.shape[-1])
+            _slice_ref_prune_mask_for_window(updated, window)
+            refs_out.append(updated)
+        else:
+            refs_out.append(blk)
+    new_payload = {k: v for k, v in payload.items() if k != "layout"}
+    new_payload["refs"] = refs_out
+    keyframes = new_payload.get("keyframes") or []
+    cond_latents_fn = getattr(model, "_cond_latents", None)
+    if callable(cond_latents_fn):
+        new_payload.update(cond_latents_fn(keyframes, refs_out))
+    else:
+        new_payload["cond_video_latents"] = [kf["latent"] for kf in keyframes if kf.get("latent") is not None] + [r["latent"] for r in refs_out if "latent" in r]
+        new_payload["cond_audio_latents"] = [kf["audio_latent"] for kf in keyframes if kf.get("audio_latent") is not None] + [r["audio_latent"] for r in refs_out if r.get("audio_latent") is not None]
+    return new_payload
+
+
+def _build_h3_context_handler(
+    sched_enum: Any,
+    fuse_enum: Any,
+    ctx_len: int,
+    ctx_ov: int,
+    freenoise: bool,
+    split_conds_to_windows: bool,
+    sequential_steps: int,
+    sequential_carry: int,
+    slice_ref_video: bool,
+) -> Any:
+    import comfy.context_windows
+    import comfy.utils
+
+    class _MiniMaxH3ContextHandler(comfy.context_windows.IndexListContextHandler):
+
+        def __init__(self) -> None:
+            super().__init__(
+                context_schedule=sched_enum,
+                fuse_method=fuse_enum,
+                context_length=ctx_len,
+                context_overlap=ctx_ov,
+                context_stride=1,
+                closed_loop=False,
+                dim=2,
+                freenoise=bool(freenoise),
+                cond_retain_index_list="",
+                split_conds_to_windows=bool(split_conds_to_windows),
+                latent_retain_index_list="",
+                causal_window_fix=False,
+            )
+            self.sequential_steps = max(0, int(sequential_steps))
+            self.sequential_carry = max(2, int(sequential_carry))
+            self.slice_ref_video = bool(slice_ref_video)
+            self._active_window_idx: int | None = None
+            self._active_total_windows: int = 0
+            if not self.slice_ref_video:
+                import comfy.patcher_extension
+
+                def _preserve_unsliced_ref_videos(cond_key, cond_value, window, x_in, device, new_cond_item):
+                    if cond_key != "minimax_payload":
+                        return None
+                    payload = getattr(cond_value, "cond", None)
+                    if not isinstance(payload, dict):
+                        return None
+                    refs = payload.get("refs") or []
+                    if not any(r.get("kind") in ("video", "video_audio") and r.get("latent_t") == window.total_frames for r in refs):
+                        return None
+                    model_ref = getattr(self, "_model", None)
+                    if payload.get("keyframes") and model_ref is not None and callable(getattr(model_ref, "_window_payload", None)):
+                        windowed = model_ref._window_payload(dict(payload, refs=[]), window)
+                        windowed["refs"] = refs
+                        cond_latents_fn = getattr(model_ref, "_cond_latents", None)
+                        if callable(cond_latents_fn):
+                            windowed.update(cond_latents_fn(windowed.get("keyframes"), refs))
+                        else:
+                            kfs = windowed.get("keyframes") or []
+                            windowed["cond_video_latents"] = [kf["latent"] for kf in kfs if kf.get("latent") is not None] + [r["latent"] for r in refs if "latent" in r]
+                            windowed["cond_audio_latents"] = [kf["audio_latent"] for kf in kfs if kf.get("audio_latent") is not None] + [r["audio_latent"] for r in refs if r.get("audio_latent") is not None]
+                        return cond_value._copy_with(windowed)
+                    preserved = {k: v for k, v in payload.items() if k != "layout"}
+                    return cond_value._copy_with(preserved)
+
+                comfy.patcher_extension.add_callback_with_key(
+                    comfy.context_windows.IndexListCallbacks.RESIZE_COND_ITEM,
+                    "uc_h3_preserve_unsliced_refs",
+                    _preserve_unsliced_ref_videos,
+                    self.callbacks,
+                )
+
+        def _select_window_conds(self, cond_in: list[dict], window: Any) -> tuple[list[dict], bool]:
+            if not cond_in or len(cond_in) <= 1:
+                return cond_in, False
+            win_start = int(window.index_list[0])
+            win_end = int(window.index_list[-1])
+            tagged: list[tuple[int, int, dict]] = []
+            untagged: list[dict] = []
+            for entry in cond_in:
+                bounds = entry.get("minimax_context_window_bounds")
+                if isinstance(bounds, (tuple, list)) and len(bounds) == 2:
+                    tagged.append((int(bounds[0]), int(bounds[1]), entry))
+                else:
+                    untagged.append(entry)
+            if tagged:
+                exact = [entry for b_start, b_end, entry in tagged if b_start == win_start and b_end == win_end]
+                if exact:
+                    return exact + untagged, True
+                best_bounds = max({(b_start, b_end) for b_start, b_end, _ in tagged}, key=lambda b: (min(b[1], win_end) - max(b[0], win_start), -abs(b[0] - win_start)))
+                matched = [entry for b_start, b_end, entry in tagged if (b_start, b_end) == best_bounds]
+                return matched + untagged, True
+            if self.split_conds_to_windows and self._active_window_idx is not None and self._active_total_windows == len(cond_in):
+                if 0 <= self._active_window_idx < len(cond_in):
+                    return [cond_in[self._active_window_idx]], True
+            return cond_in, False
+
+        def evaluate_context_windows(self, calc_cond_batch, model, x_in, conds, timestep, enumerated_context_windows, model_options, window_state, total_windows=None, device=None, first_device=None):
+            resolved_total = total_windows or len(enumerated_context_windows)
+            extra_kw = {}
+            if device is not None:
+                extra_kw["device"] = device
+            if first_device is not None:
+                extra_kw["first_device"] = first_device
+            if len(enumerated_context_windows) == 1:
+                self._active_window_idx = enumerated_context_windows[0][0]
+                self._active_total_windows = resolved_total
+                try:
+                    return super().evaluate_context_windows(calc_cond_batch, model, x_in, conds, timestep, enumerated_context_windows, model_options, window_state, total_windows=total_windows, **extra_kw)
+                finally:
+                    self._active_window_idx = None
+                    self._active_total_windows = 0
+            results = []
+            for win_idx, win in enumerated_context_windows:
+                self._active_window_idx = win_idx
+                self._active_total_windows = resolved_total
+                try:
+                    results.extend(super().evaluate_context_windows(calc_cond_batch, model, x_in, conds, timestep, [(win_idx, win)], model_options, window_state, total_windows=resolved_total, **extra_kw))
+                finally:
+                    self._active_window_idx = None
+                    self._active_total_windows = 0
+            return results
+
+        def get_resized_cond(self, cond_in: list[dict] | None, x_in: torch.Tensor, window: Any, device=None) -> list | None:
+            routed = False
+            selected_in = cond_in
+            if cond_in is not None:
+                selected_in, routed = self._select_window_conds(cond_in, window)
+            if routed and self.split_conds_to_windows:
+                prev_split = self.split_conds_to_windows
+                self.split_conds_to_windows = False
+                try:
+                    resized = super().get_resized_cond(selected_in, x_in, window, device=device)
+                finally:
+                    self.split_conds_to_windows = prev_split
+            else:
+                resized = super().get_resized_cond(selected_in, x_in, window, device=device)
+            if not self.slice_ref_video or not resized:
+                return resized
+            model_ref = getattr(self, "_model", None)
+            for cond_item in resized:
+                model_conds = cond_item.get("model_conds")
+                if not isinstance(model_conds, dict):
+                    continue
+                payload_cond = model_conds.get("minimax_payload")
+                if payload_cond is None or not isinstance(getattr(payload_cond, "cond", None), dict):
+                    continue
+                sliced_payload = _slice_h3_ref_videos_for_window(payload_cond.cond, window, model_ref)
+                if sliced_payload is not None:
+                    model_conds["minimax_payload"] = payload_cond._copy_with(sliced_payload)
+                elif len(window.index_list) < window.total_frames:
+                    # Core 6905872e3 may have already sliced the video latent while leaving a 3D prune mask unsliced
+                    refs_cur = payload_cond.cond.get("refs") or []
+                    if any(isinstance(r.get("uc_ref_prune"), dict) and torch.is_tensor(r["uc_ref_prune"].get("keep")) and r["uc_ref_prune"]["keep"].ndim == 3 and r["uc_ref_prune"]["keep"].shape[0] == window.total_frames for r in refs_cur):
+                        updated_refs = []
+                        for r in refs_cur:
+                            r_copy = dict(r)
+                            _slice_ref_prune_mask_for_window(r_copy, window)
+                            updated_refs.append(r_copy)
+                        patched_payload = dict(payload_cond.cond, refs=updated_refs)
+                        model_conds["minimax_payload"] = payload_cond._copy_with(patched_payload)
+            return resized
+
+        def sample_sequential(self, executor, guider, sigmas, extra_args, callback, noise, latent_image=None, denoise_mask=None, disable_pbar=False):
+            model = guider.inner_model
+            self._model = model
+            steps = min(self.sequential_steps, max(0, len(sigmas) - 1))
+            if steps <= 0:
+                return executor(guider, sigmas, extra_args, callback, noise, latent_image, denoise_mask, disable_pbar)
+            eff_latent = torch.zeros_like(noise) if latent_image is None else latent_image
+            window_state = self._build_window_state(noise, list(guider.conds.values()), model)
+            windows = [window_state.prepare_window(w, model) for w in self.get_context_windows(model, window_state.latents[0], extra_args["model_options"])]
+            if len(windows) <= 1:
+                return executor(guider, sigmas, extra_args, callback, noise, latent_image, denoise_mask, disable_pbar)
+
+            total_steps = len(windows) * steps + len(sigmas) - 1 - steps
+            state = self._sample_windows(
+                executor,
+                guider,
+                sigmas[:steps + 1],
+                extra_args,
+                callback,
+                noise,
+                eff_latent,
+                denoise_mask,
+                disable_pbar,
+                window_state,
+                windows,
+                total_steps,
+            )
+            sigma = sigmas[steps]
+            model_sampling = model.model_sampling
+            if steps == len(sigmas) - 1 or float(sigma) <= 0.0:
+                inv_fn = getattr(model_sampling, "inverse_noise_scaling", None)
+                return inv_fn(sigma, state) if callable(inv_fn) else state
+
+            state -= model_sampling.noise_scaling(sigma, torch.zeros_like(state), eff_latent)
+            denom = model_sampling.noise_scaling(sigma, torch.ones_like(state), torch.zeros_like(state))
+            state /= denom
+
+            def joint_callback(i, x0, x, total):
+                if callback is not None:
+                    callback(len(windows) * steps + i, x0, x, total_steps)
+
+            return executor(guider, sigmas[steps:], extra_args, joint_callback, state, latent_image, denoise_mask, disable_pbar)
+
+        def _sample_windows(self, executor, guider, sigmas, extra_args, callback, noise, latent_image, denoise_mask, disable_pbar, window_state, windows, total_steps):
+            model = guider.inner_model
+            steps = len(sigmas) - 1
+            cond_lists = list(guider.conds.values())
+            dims = window_state.modality_dims
+            mask_conds_fn = getattr(model, "denoise_mask_conds", None) or getattr(model, "_denoise_mask_conds", None)
+
+            def unpack(t, shapes):
+                return list(comfy.utils.unpack_latents(t, shapes)) if window_state.is_multimodal else [t]
+
+            def pack(parts):
+                return comfy.utils.pack_latents(parts) if window_state.is_multimodal else (parts[0], [parts[0].shape])
+
+            shapes = window_state.latent_shapes
+            noise_parts = unpack(noise, shapes)
+            mask_parts = unpack(denoise_mask, shapes) if denoise_mask is not None else None
+            state = [torch.empty_like(p) for p in noise_parts]
+            clean = [p.clone() for p in unpack(latent_image, shapes)]
+            owned = [0] * len(dims)
+            base_model_options = {k: v for k, v in extra_args["model_options"].items() if k != "context_handler"}
+            base_t_opts = base_model_options.get("transformer_options") or {}
+            conds, latent_shapes = guider.conds, getattr(model, "latent_shapes", None)
+
+            for wi, window in enumerate(windows):
+                warm_t_opts = dict(base_t_opts)
+                warm_t_opts["context_window"] = window
+                warm_t_opts["uc_h3_sequential_warmup"] = True
+                warm_model_options = dict(base_model_options)
+                warm_model_options["transformer_options"] = warm_t_opts
+                warm_args = {**extra_args, "model_options": warm_model_options}
+                if extra_args.get("seed") is not None:
+                    warm_args["seed"] = extra_args["seed"] + wi
+
+                mod_windows = [window.get_window_for_modality(m) for m in range(len(dims))]
+                sub_noise, sub_shapes = pack([_slice_window_tensor(w, p) for w, p in zip(mod_windows, noise_parts)])
+                sub_latent, _ = pack([_slice_window_tensor(w, p) for w, p in zip(mod_windows, clean)])
+                masks = [_slice_window_tensor(w, p).clone() for w, p in zip(mod_windows, mask_parts)] if mask_parts is not None else None
+                for m, w in enumerate(mod_windows):
+                    held = owned[m] - w.index_list[0]
+                    if held > 0:
+                        start = max(0, held - self.sequential_carry) if m == 0 else 0
+                        if masks is None:
+                            masks = [torch.ones_like(p) for p in unpack(sub_noise, sub_shapes)]
+                        masks[m].narrow(dims[m], start, held - start).zero_()
+                sub_mask = pack(masks)[0] if masks is not None else None
+
+                self._active_window_idx = wi
+                self._active_total_windows = len(windows)
+                try:
+                    sub_conds = [self.get_resized_cond(c, window_state.latents[0], window) for c in cond_lists]
+                finally:
+                    self._active_window_idx = None
+                    self._active_total_windows = 0
+                window_state.patch_latent_shapes(sub_conds, sub_shapes)
+                if sub_mask is not None and callable(mask_conds_fn):
+                    mask_conds = mask_conds_fn(sub_mask, sub_shapes)
+                    if mask_conds:
+                        for c in sub_conds:
+                            for item in c or []:
+                                item["model_conds"].update(mask_conds)
+
+                def window_callback(i, x0, x, total, _wi=wi, _mod_windows=mod_windows, _sub_shapes=sub_shapes):
+                    for m, (w, p) in enumerate(zip(_mod_windows, unpack(x0, _sub_shapes))):
+                        clean[m].narrow(dims[m], w.index_list[0], len(w.index_list)).copy_(p)
+                    if callback is not None:
+                        full = pack(clean)[0]
+                        callback(_wi * steps + i, full, full, total_steps)
+
+                guider.conds = dict(zip(conds.keys(), sub_conds))
+                if window_state.is_multimodal:
+                    model.latent_shapes = sub_shapes
+                try:
+                    out = executor(guider, sigmas, warm_args, window_callback, sub_noise, sub_latent, sub_mask, disable_pbar)
+                finally:
+                    guider.conds = conds
+                    if hasattr(model, "latent_shapes"):
+                        model.latent_shapes = latent_shapes
+
+                out = model.model_sampling.noise_scaling(sigmas[-1], torch.zeros_like(out), out)
+                for m, (w, x_part) in enumerate(zip(mod_windows, unpack(out, sub_shapes))):
+                    local = max(0, owned[m] - w.index_list[0])
+                    n = len(w.index_list) - local
+                    state[m].narrow(dims[m], w.index_list[0] + local, n).copy_(x_part.narrow(dims[m], local, n))
+                    owned[m] = w.index_list[-1] + 1
+                del out, sub_noise, sub_latent, sub_mask, sub_conds, masks
+
+            return pack(state)[0]
+
+    return _MiniMaxH3ContextHandler()
+
+
+def _uc_h3_sampler_sample_wrapper(executor, guider, sigmas, extra_args, callback, noise, *args, **kwargs):
+    model_options = extra_args.get("model_options", None)
+    if model_options is None:
+        raise Exception("model_options not found in sampler_sample_wrapper; this should never happen, something went wrong.")
+    handler = model_options.get("context_handler", None)
+    if handler is None:
+        raise Exception("context_handler not found in sampler_sample_wrapper; this should never happen, something went wrong.")
+    if getattr(handler, "sequential_steps", 0) > 0 and hasattr(handler, "sample_sequential"):
+        return handler.sample_sequential(executor, guider, sigmas, extra_args, callback, noise, *args, **kwargs)
+    if getattr(handler, "freenoise", False):
+        conds = [guider.conds.get("positive", guider.conds.get("negative", []))]
+        noise = handler._apply_freenoise(noise, conds, extra_args["seed"], guider.model_patcher.model)
+    return executor(guider, sigmas, extra_args, callback, noise, *args, **kwargs)
+
+
+def patch_minimax_h3_context_windows(
+    model: Any,
+    context_length: Any = 124,
+    context_overlap: Any = 5,
+    fuse_method: str = "pyramid",
+    freenoise: bool = True,
+    split_conds_to_windows: bool = False,
+    sequential_steps: int = 0,
+    carry_frames: Any = 5,
+    slice_ref_video: bool = True,
+    enabled: bool = True,
+    *,
+    window_size: Any = None,
+    overlap: Any = None,
+    blend_profile: str | None = None,
+) -> Any:
     """Patch a MiniMax H3 model with sliding temporal context windows aligned to its 17n+5 grid."""
-    if str(window_size).strip().lower().startswith("disable"):
+    if not enabled:
+        return model
+
+    raw_length = window_size if window_size is not None else context_length
+    raw_overlap = overlap if overlap is not None else context_overlap
+    raw_fuse = blend_profile if blend_profile is not None else fuse_method
+
+    if str(raw_length).strip().lower().startswith("disable") or (isinstance(raw_length, (int, float)) and not isinstance(raw_length, bool) and int(raw_length) <= 0):
         return model
 
     import comfy.context_windows
+    import comfy.patcher_extension
 
-    from .sampling_helpers import h3_snap_frame_count
-
-    w_frames = h3_snap_frame_count(parse_h3_context_frames(window_size, 124))
-    ov_frames = h3_snap_frame_count(parse_h3_context_frames(overlap, 39))
+    w_frames = h3_snap_frame_count(max(22, parse_h3_context_frames(raw_length, 124)))
+    ov_frames = h3_snap_frame_count(max(5, parse_h3_context_frames(raw_overlap, 5)))
+    c_frames = h3_snap_frame_count(max(5, parse_h3_context_frames(carry_frames, 5)))
 
     # Convert frames on the 17n+5 grid to DiT video latent temporal units (5n+2)
-    ctx_len = 2 if w_frames <= 5 else ((w_frames - 5) // 17) * 5 + 2
-    ctx_ov = 2 if ov_frames <= 5 else ((ov_frames - 5) // 17) * 5 + 2
-    ctx_ov = min(ctx_ov, max(0, ctx_len - 5))
+    ctx_len = _h3_frames_to_video_latents(w_frames)
+    ctx_ov = min(_h3_frames_to_video_latents(ov_frames), max(0, ctx_len - 5))
+    seq_steps = max(0, int(sequential_steps or 0))
+    seq_carry = _h3_frames_to_video_latents(c_frames)
 
-    fuse_enum = comfy.context_windows.get_matching_fuse_method(str(blend_profile).strip().lower())
+    fuse_enum = comfy.context_windows.get_matching_fuse_method(str(raw_fuse).strip().lower())
     sched_enum = comfy.context_windows.get_matching_context_schedule(comfy.context_windows.ContextSchedules.STATIC_STANDARD)
 
     patched = model.clone()
-    patched.model_options["context_handler"] = comfy.context_windows.IndexListContextHandler(
-        context_schedule=sched_enum, fuse_method=fuse_enum, context_length=ctx_len, context_overlap=ctx_ov, context_stride=1, closed_loop=False, dim=2, freenoise=bool(freenoise), cond_retain_index_list="", split_conds_to_windows=False, latent_retain_index_list="", causal_window_fix=False
+    patched.model_options["context_handler"] = _build_h3_context_handler(
+        sched_enum=sched_enum,
+        fuse_enum=fuse_enum,
+        ctx_len=ctx_len,
+        ctx_ov=ctx_ov,
+        freenoise=bool(freenoise),
+        split_conds_to_windows=bool(split_conds_to_windows),
+        sequential_steps=seq_steps,
+        sequential_carry=seq_carry,
+        slice_ref_video=bool(slice_ref_video),
     )
+    if hasattr(patched, "remove_wrappers_with_key"):
+        patched.remove_wrappers_with_key(comfy.patcher_extension.WrappersMP.PREPARE_SAMPLING, "ContextWindows_prepare_sampling")
+        patched.remove_wrappers_with_key(comfy.patcher_extension.WrappersMP.SAMPLER_SAMPLE, "ContextWindows_sampler_sample")
     comfy.context_windows.create_prepare_sampling_wrapper(patched)
-    if freenoise:
-        comfy.context_windows.create_sampler_sample_wrapper(patched)
+    if freenoise or seq_steps > 0:
+        if hasattr(comfy.context_windows.IndexListContextHandler, "sample_sequential") and hasattr(comfy.context_windows, "create_sampler_sample_wrapper"):
+            comfy.context_windows.create_sampler_sample_wrapper(patched)
+        else:
+            patched.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.SAMPLER_SAMPLE, "ContextWindows_sampler_sample", _uc_h3_sampler_sample_wrapper)
     return patched
 
 
@@ -3715,7 +5203,7 @@ def build_h3_spatial_tile_weight(tile_h: int, tile_w: int, top_ov: int, bottom_o
         if ro > 0:
             t = torch.arange(ro, 0, -1, device=device, dtype=torch.float32) / float(ro + 1)
             ramp = 0.5 * (1.0 - torch.cos(math.pi * t)) if blend_profile == "cosine" else t
-            w[length - ro :] = torch.minimum(w[length - ro :], ramp)
+            w[length - ro:] = torch.minimum(w[length - ro:], ramp)
         return w.clamp_min(1e-4)
 
     wy = _axis_w(tile_h, top_ov, bottom_ov).view(1, 1, 1, tile_h, 1)
@@ -3750,7 +5238,7 @@ def _crop_h3_conds_for_spatial_tile(conds: Sequence[Any], h_full: int, w_full: i
             nc = dict(c_dict)
             mask = nc.get("mask")
             if torch.is_tensor(mask) and mask.ndim >= 2 and mask.shape[-2] == h_full and mask.shape[-1] == w_full:
-                nc["mask"] = mask[..., r0 : r0 + tr, c0 : c0 + tc].contiguous()
+                nc["mask"] = mask[..., r0:r0 + tr, c0:c0 + tc].contiguous()
             mc = dict(nc.get("model_conds", {}))
             if tile_shapes is not None and "latent_shapes" in mc:
                 ls_obj = mc["latent_shapes"]
@@ -3759,7 +5247,7 @@ def _crop_h3_conds_for_spatial_tile(conds: Sequence[Any], h_full: int, w_full: i
                 dm_obj = mc["denoise_mask"]
                 dm_val = getattr(dm_obj, "cond", dm_obj)
                 if torch.is_tensor(dm_val) and dm_val.ndim == 5 and dm_val.shape[-2] == h_full and dm_val.shape[-1] == w_full:
-                    dm_crop = dm_val[..., r0 : r0 + tr, c0 : c0 + tc].contiguous()
+                    dm_crop = dm_val[..., r0:r0 + tr, c0:c0 + tc].contiguous()
                     mc["denoise_mask"] = dm_obj._copy_with(dm_crop) if hasattr(dm_obj, "_copy_with") else dm_crop
             if "minimax_payload" in mc:
                 mp_obj = mc["minimax_payload"]
@@ -3774,11 +5262,11 @@ def _crop_h3_conds_for_spatial_tile(conds: Sequence[Any], h_full: int, w_full: i
                             lt = kf.get("latent")
                             if torch.is_tensor(lt) and lt.ndim == 5:
                                 if lt.shape[3] == h_full and lt.shape[4] == w_full:
-                                    nkf["latent"] = lt[:, :, :, r0 : r0 + tr, c0 : c0 + tc].contiguous()
+                                    nkf["latent"] = lt[:, :, :, r0:r0 + tr, c0:c0 + tc].contiguous()
                                 else:
                                     b_k, c_k, t_k, h_k, w_k = lt.shape
                                     lt_res = F.interpolate(lt.to(torch.float32).reshape(b_k * t_k, c_k, h_k, w_k), size=(h_full, w_full), mode="bilinear", align_corners=False).to(lt.dtype).reshape(b_k, c_k, t_k, h_full, w_full)
-                                    nkf["latent"] = lt_res[:, :, :, r0 : r0 + tr, c0 : c0 + tc].contiguous()
+                                    nkf["latent"] = lt_res[:, :, :, r0:r0 + tr, c0:c0 + tc].contiguous()
                             cropped_kfs.append(nkf)
                         new_payload["keyframes"] = cropped_kfs
                         refs = payload.get("refs") or []
@@ -3825,10 +5313,11 @@ def patch_minimax_h3_spatial_tiles(model: Any, tile_width: int = 768, tile_heigh
         if len(rows) == 1 and len(cols) == 1:
             return executor(inner_model, conds, x_in, timestep, model_options)
 
+        accum_device = comfy.model_management.intermediate_device()
         num_branches = len(conds)
-        video_acc = [torch.zeros_like(video, dtype=torch.float32) for _ in range(num_branches)]
-        video_w_acc = torch.zeros((1, 1, 1, h_full, w_full), device=video.device, dtype=torch.float32)
-        extra_acc = [[torch.zeros_like(s, dtype=torch.float32) for s in extra_streams] for _ in range(num_branches)]
+        video_acc = [torch.zeros_like(video, device=accum_device, dtype=torch.float32) for _ in range(num_branches)]
+        video_w_acc = torch.zeros((1, 1, 1, h_full, w_full), device=accum_device, dtype=torch.float32)
+        extra_acc = [[torch.zeros_like(s, device=accum_device, dtype=torch.float32) for s in extra_streams] for _ in range(num_branches)]
         extra_w_sum = 0.0
 
         orig_model_shapes = getattr(inner_model, "latent_shapes", None)
@@ -3837,7 +5326,7 @@ def patch_minimax_h3_spatial_tiles(model: Any, tile_width: int = 768, tile_heigh
                 tr = trows[ri]
                 for cj, c0 in enumerate(cols):
                     tc = tcols[cj]
-                    v_tile = video[:, :, :, r0 : r0 + tr, c0 : c0 + tc].contiguous()
+                    v_tile = video[:, :, :, r0:r0 + tr, c0:c0 + tc].contiguous()
                     if is_packed_av:
                         tile_x_in, tile_shapes = comfy.utils.pack_latents([v_tile, *extra_streams])
                     else:
@@ -3851,8 +5340,8 @@ def patch_minimax_h3_spatial_tiles(model: Any, tile_width: int = 768, tile_heigh
                     tile_opts["transformer_options"] = t_opts
 
                     tile_outs = executor(inner_model, tile_conds, tile_x_in, timestep, tile_opts)
-                    w_2d = build_h3_spatial_tile_weight(tr, tc, top_ovl[ri], bottom_ovl[ri], left_ovl[cj], right_ovl[cj], profile, video.device, torch.float32)
-                    video_w_acc[:, :, :, r0 : r0 + tr, c0 : c0 + tc] += w_2d
+                    w_2d = build_h3_spatial_tile_weight(tr, tc, top_ovl[ri], bottom_ovl[ri], left_ovl[cj], right_ovl[cj], profile, accum_device, torch.float32)
+                    video_w_acc[:, :, :, r0:r0 + tr, c0:c0 + tc] += w_2d
                     area_w = float(tr * tc)
                     extra_w_sum += area_w
 
@@ -3862,10 +5351,10 @@ def patch_minimax_h3_spatial_tiles(model: Any, tile_width: int = 768, tile_heigh
                             unpacked_b = comfy.utils.unpack_latents(out_b, tile_shapes)
                             v_out = unpacked_b[0]
                             for si, s_out in enumerate(unpacked_b[1:]):
-                                extra_acc[bi][si].add_(s_out.to(torch.float32), alpha=area_w)
+                                extra_acc[bi][si].add_(s_out.to(device=accum_device, dtype=torch.float32), alpha=area_w)
                         else:
                             v_out = out_b
-                        video_acc[bi][:, :, :, r0 : r0 + tr, c0 : c0 + tc] += v_out.to(torch.float32) * w_2d
+                        video_acc[bi][:, :, :, r0:r0 + tr, c0:c0 + tc] += v_out.to(device=accum_device, dtype=torch.float32) * w_2d
         finally:
             if orig_model_shapes is not None:
                 inner_model.latent_shapes = orig_model_shapes
@@ -3874,9 +5363,9 @@ def patch_minimax_h3_spatial_tiles(model: Any, tile_width: int = 768, tile_heigh
         inv_aw = 1.0 / max(extra_w_sum, 1e-6)
         final_branches: list[torch.Tensor] = []
         for bi in range(num_branches):
-            fused_v = (video_acc[bi] * inv_vw).to(dtype=video.dtype)
+            fused_v = (video_acc[bi] * inv_vw).to(device=video.device, dtype=video.dtype)
             if is_packed_av:
-                fused_extras = [(acc * inv_aw).to(dtype=orig.dtype) for acc, orig in zip(extra_acc[bi], extra_streams)]
+                fused_extras = [(acc * inv_aw).to(device=orig.device, dtype=orig.dtype) for acc, orig in zip(extra_acc[bi], extra_streams)]
                 packed_out, _ = comfy.utils.pack_latents([fused_v, *fused_extras])
                 final_branches.append(packed_out)
             else:
@@ -3887,4 +5376,584 @@ def patch_minimax_h3_spatial_tiles(model: Any, tile_width: int = 768, tile_heigh
     wrapper_type = comfy.patcher_extension.WrappersMP.CALC_COND_BATCH
     patched.remove_wrappers_with_key(wrapper_type, MINIMAX_H3_SPATIAL_TILE_WRAPPER_KEY)
     patched.add_wrapper_with_key(wrapper_type, MINIMAX_H3_SPATIAL_TILE_WRAPPER_KEY, _spatial_tile_calc_cond_batch)
+    return patched
+
+
+MINIMAX_H3_REF_PRUNE_WRAPPER_KEY = "uc_minimax_h3_ref_token_prune"
+_H3_REF_LORA_QKV = (("attn.to_q", "q_up"), ("attn.to_k", "k_up"), ("attn.to_v", "v_up"))
+_H3_REF_LORA_DIFFUSERS_PAIRS = {
+    "attn.to_out.0": ("out_down", "out_up"),
+    "ff.net.0.proj": ("fc1_down", "fc1_up"),
+    "ff.net.2": ("fc2_down", "fc2_up"),
+}
+_H3_REF_LORA_COMFY_PAIRS = {
+    "attn.qkv_proj": ("qkv_full_down", "qkv_full_up"),
+    "attn.out_proj": ("out_down", "out_up"),
+    "mlp.fc1": ("fc1_down", "fc1_up"),
+    "mlp.fc2": ("fc2_down", "fc2_up"),
+}
+_H3_REF_LORA_FACTOR_RE = re.compile(r"^(?:base_model\.model\.)?(?:transformer\.|diffusion_model\.)?(?:transformer_blocks|blocks)\.(?P<block>\d+)\.(?P<tail>.+?)\.(?:lora_(?P<ab>[AB])|lora[._](?P<word>down|up))(?:\.default)?(?:\.weight)?$")
+_H3_REF_LORA_ALPHA_RE = re.compile(r"^(?:base_model\.model\.)?(?:transformer\.|diffusion_model\.)?(?:transformer_blocks|blocks)\.(?P<block>\d+)\.(?P<tail>.+?)\.alpha$")
+
+
+def _supports_preferred_attention() -> bool:
+    try:
+        return "preferred_attention" in inspect.signature(comfy.ldm.modules.attention.optimized_attention).parameters
+    except (AttributeError, TypeError, ValueError):
+        return hasattr(comfy.ldm.modules.attention, "ComfyAttention")
+
+
+_H3_SUPPORTS_PREFERRED_ATTN = _supports_preferred_attention()
+
+
+class MiniMaxH3RefRowLoRA(torch.nn.Module):
+    """Reference-row-only LoRA for MiniMax H3 DiT blocks using ComfyUI cast-aware linear layers."""
+
+    def __init__(self, shapes: list[dict[str, tuple[int, int]]], meta: list[dict[str, Any]], dtype: torch.dtype = torch.bfloat16) -> None:
+        super().__init__()
+        import comfy.ops
+
+        ops = comfy.ops.manual_cast
+        self.blocks = torch.nn.ModuleList()
+        for layer_shapes in shapes:
+            mod = torch.nn.ModuleDict()
+            for name, (out_f, in_f) in layer_shapes.items():
+                mod[name] = ops.Linear(in_f, out_f, bias=False, device="meta", dtype=dtype)
+            self.blocks.append(mod)
+        self.meta = meta
+        self.train(False)
+
+    def bytes(self) -> int:
+        return sum(p.numel() * p.element_size() for p in self.parameters())
+
+
+def _resolve_h3_ref_lora_scale(meta_alpha: float | None, layer_alpha: torch.Tensor | None, rank: int, strength: float) -> float:
+    if layer_alpha is not None and torch.is_tensor(layer_alpha) and layer_alpha.numel() > 0:
+        alpha = float(layer_alpha.detach().float().flatten()[0].item())
+    elif meta_alpha is not None and meta_alpha > 0.0:
+        alpha = meta_alpha
+    else:
+        alpha = float(rank)
+    return (alpha / max(1, int(rank))) * float(strength)
+
+
+def load_minimax_h3_ref_row_lora(
+    path: str,
+    strength: float,
+    num_blocks: int,
+    load_device: Any = None,
+    offload_device: Any = None,
+) -> tuple[MiniMaxH3RefRowLoRA, Any, dict[str, str]]:
+    """Stream a Diffusers or ComfyUI MiniMax H3 LoRA via UnifiedEfficientLoader into a ref-row-only ModelPatcher."""
+    from unifiedefficientloader import MemoryEfficientSafeOpen
+
+    handler = MemoryEfficientSafeOpen(path, low_memory=True)
+    try:
+        file_meta = {str(k): str(v) for k, v in (handler.metadata() or {}).items()}
+        raw_alpha = file_meta.get("lora_alpha")
+        meta_alpha = float(raw_alpha) if raw_alpha not in (None, "", "0", "0.0") else None
+
+        by_block: dict[int, dict[str, dict[str, str]]] = {}
+        alphas_by_block: dict[int, dict[str, str]] = {}
+        for key in handler.keys():
+            m = _H3_REF_LORA_FACTOR_RE.fullmatch(key)
+            if m:
+                blk_idx = int(m.group("block"))
+                if 0 <= blk_idx < num_blocks:
+                    tail = m.group("tail")
+                    factor = m.group("ab") or ("A" if m.group("word") == "down" else "B")
+                    by_block.setdefault(blk_idx, {}).setdefault(tail, {})[factor] = key
+                continue
+            am = _H3_REF_LORA_ALPHA_RE.fullmatch(key)
+            if am:
+                blk_idx = int(am.group("block"))
+                if 0 <= blk_idx < num_blocks:
+                    alphas_by_block.setdefault(blk_idx, {})[am.group("tail")] = key
+
+        if not by_block:
+            raise ValueError(f"LoRA '{os.path.basename(path)}' contains no compatible MiniMax H3 block keys.")
+
+        shapes: list[dict[str, tuple[int, int]]] = []
+        meta: list[dict[str, Any]] = []
+        sd: dict[str, torch.Tensor] = {}
+
+        for blk_idx in range(num_blocks):
+            blk_tails = by_block.get(blk_idx, {})
+            blk_alphas = alphas_by_block.get(blk_idx, {})
+            if not blk_tails:
+                shapes.append({})
+                meta.append({})
+                continue
+
+            needed_keys: list[str] = []
+            for tail, pair in blk_tails.items():
+                if "A" in pair and "B" in pair:
+                    needed_keys.append(pair["A"])
+                    needed_keys.append(pair["B"])
+                    if tail in blk_alphas:
+                        needed_keys.append(blk_alphas[tail])
+
+            loaded: dict[str, torch.Tensor] = {}
+            if needed_keys:
+                stream = handler.async_stream(needed_keys, batch_size=1, prefetch_batches=1, pin_memory=False)
+                try:
+                    for batch in stream:
+                        for k, tensor in batch:
+                            try:
+                                loaded[k] = tensor.to(dtype=torch.bfloat16).cpu().contiguous() if tensor.ndim == 2 else tensor.detach().cpu()
+                            finally:
+                                handler.mark_processed(k)
+                finally:
+                    stream.close()
+
+            w: dict[str, torch.Tensor] = {}
+            m_blk: dict[str, Any] = {}
+
+            def _get_pair(t_name: str) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+                pair = blk_tails.get(t_name)
+                if not pair or "A" not in pair or "B" not in pair:
+                    return None, None, None
+                a_t = loaded.get(pair["A"])
+                b_t = loaded.get(pair["B"])
+                alp_t = loaded.get(blk_alphas[t_name]) if t_name in blk_alphas else None
+                return a_t, b_t, alp_t
+
+            # Diffusers split Q/K/V LoRA
+            qkv_present = []
+            for slice_idx, (t_name, up_name) in enumerate(_H3_REF_LORA_QKV):
+                a_t, b_t, alp_t = _get_pair(t_name)
+                if a_t is not None and b_t is not None:
+                    qkv_present.append((slice_idx, up_name, a_t, b_t, alp_t))
+            if qkv_present:
+                w["qkv_down"] = torch.cat([a_t for _, _, a_t, _, _ in qkv_present], dim=0).contiguous()
+                m_blk["qkv"] = []
+                for slice_idx, up_name, a_t, b_t, alp_t in qkv_present:
+                    w[up_name] = b_t
+                    rank = int(a_t.shape[0])
+                    m_blk["qkv"].append((slice_idx, up_name, _resolve_h3_ref_lora_scale(meta_alpha, alp_t, rank, strength), rank))
+
+            # Diffusers direct pairs (with SwiGLU [value; gate] -> ComfyUI [gate; value] swap on ff.net.0.proj)
+            for t_name, (down_name, up_name) in _H3_REF_LORA_DIFFUSERS_PAIRS.items():
+                a_t, b_t, alp_t = _get_pair(t_name)
+                if a_t is None or b_t is None:
+                    continue
+                if t_name == "ff.net.0.proj":
+                    half = b_t.shape[0] // 2
+                    b_t = torch.cat([b_t[half:], b_t[:half]], dim=0).contiguous()
+                w[down_name] = a_t
+                w[up_name] = b_t
+                m_blk[down_name] = _resolve_h3_ref_lora_scale(meta_alpha, alp_t, int(a_t.shape[0]), strength)
+
+            # ComfyUI native pairs (when a pre-converted LoRA is provided): match comfy/lora.py by using per-layer .alpha only, never Diffusers header lora_alpha against block-diagonal fused QKV rank.
+            for t_name, (down_name, up_name) in _H3_REF_LORA_COMFY_PAIRS.items():
+                if down_name in w or (down_name == "qkv_full_down" and "qkv" in m_blk):
+                    continue
+                a_t, b_t, alp_t = _get_pair(t_name)
+                if a_t is None or b_t is None:
+                    continue
+                w[down_name] = a_t
+                w[up_name] = b_t
+                m_blk[down_name] = _resolve_h3_ref_lora_scale(None, alp_t, int(a_t.shape[0]), strength)
+
+            shapes.append({k: (int(v.shape[0]), int(v.shape[1])) for k, v in w.items()})
+            meta.append(m_blk)
+            for k, v in w.items():
+                sd[f"blocks.{blk_idx}.{k}.weight"] = v
+            loaded.clear()
+    finally:
+        handler.close()
+
+    module = MiniMaxH3RefRowLoRA(shapes, meta)
+    module.load_state_dict(sd, assign=True)
+    sd.clear()
+    resolved_load_device = load_device if load_device is not None else comfy.model_management.get_torch_device()
+    resolved_offload_device = offload_device if offload_device is not None else comfy.model_management.unet_offload_device()
+    module.device = resolved_offload_device
+    patcher_cls = getattr(comfy.model_patcher, "CoreModelPatcher", comfy.model_patcher.ModelPatcher)
+    patcher = patcher_cls(
+        module,
+        load_device=resolved_load_device,
+        offload_device=resolved_offload_device,
+    )
+    return module, patcher, file_meta
+
+
+def _h3_ref_row_spans(layout: Any) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    for a, b, kind in layout.segments:
+        if kind != "ref_img" or b <= a:
+            continue
+        if spans and spans[-1][1] == a:
+            spans[-1] = (spans[-1][0], b)
+        else:
+            spans.append((a, b))
+    return spans
+
+
+def _h3_ref_lora_apply(x: torch.Tensor, down: torch.nn.Module, up: torch.nn.Module, scale: float) -> torch.Tensor:
+    return up(down(x)).mul_(scale)
+
+
+def _h3_ref_row_attention(attn: Any, x: torch.Tensor, rope_freqs: torch.Tensor | None, transformer_options: dict[str, Any], spans: list[tuple[int, int]], lw: Any, lm: dict[str, Any]) -> torch.Tensor:
+    import comfy.quant_ops
+
+    s = x.shape[0]
+    inner = attn.heads * attn.head_dim
+    qkv = attn.qkv_proj(x)
+    if "qkv" in lm:
+        for a, b in spans:
+            d = lw["qkv_down"](x[a:b])
+            off = 0
+            for slice_idx, up_name, scale, rank in lm["qkv"]:
+                qkv[a:b, slice_idx * inner:(slice_idx + 1) * inner] += lw[up_name](d[:, off:off + rank]).mul_(scale)
+                off += rank
+    elif "qkv_full_down" in lm:
+        for a, b in spans:
+            qkv[a:b] += _h3_ref_lora_apply(x[a:b], lw["qkv_full_down"], lw["qkv_full_up"], lm["qkv_full_down"])
+
+    q, k, v = qkv.split(inner, dim=-1)
+    v = v.view(s, attn.heads, attn.head_dim)
+    if rope_freqs is not None:
+        q = q.view(1, s, attn.heads, attn.head_dim)
+        k = k.view(1, s, attn.heads, attn.head_dim)
+        qw = comfy.model_management.cast_to(attn.q_norm.weight, device=x.device)
+        kw = comfy.model_management.cast_to(attn.k_norm.weight, device=x.device)
+        rot = rope_freqs.shape[-3] * 2
+        comfy.quant_ops.ck.rms_rope_split_half_(q, k, rope_freqs, qw, kw, epsilon=attn.q_norm.eps, rot_dim=rot)
+        q, k = q[0], k[0]
+    else:
+        q = attn.q_norm(q.view(s, attn.heads, attn.head_dim))
+        k = attn.k_norm(k.view(s, attn.heads, attn.head_dim))
+
+    q = comfy.ldm.modules.attention.AttentionTensorContainer(q.transpose(0, 1).unsqueeze(0))
+    k = comfy.ldm.modules.attention.AttentionTensorContainer(k.transpose(0, 1).unsqueeze(0))
+    v = comfy.ldm.modules.attention.AttentionTensorContainer(v.transpose(0, 1).unsqueeze(0))
+    extra: dict[str, Any] = {}
+    if _H3_SUPPORTS_PREFERRED_ATTN:
+        extra["preferred_attention"] = getattr(attn, "comfy_attention", None)
+    o = comfy.ldm.modules.attention.optimized_attention(q, k, v, attn.heads, mask=None, skip_reshape=True, transformer_options=transformer_options, **extra).squeeze(0)
+    out = attn.out_proj(o)
+    if "out_down" in lm:
+        for a, b in spans:
+            out[a:b] += _h3_ref_lora_apply(o[a:b], lw["out_down"], lw["out_up"], lm["out_down"])
+    return out
+
+
+def _h3_ref_row_mlp(mlp: Any, h: torch.Tensor, spans: list[tuple[int, int]], lw: Any, lm: dict[str, Any]) -> torch.Tensor:
+    import comfy.ops
+
+    h1 = mlp.fc1(h)
+    if "fc1_down" in lm:
+        for a, b in spans:
+            h1[a:b] += _h3_ref_lora_apply(h[a:b], lw["fc1_down"], lw["fc1_up"], lm["fc1_down"])
+    acts = []
+    if "fc2_down" in lm:
+        for a, b in spans:
+            gate, value = h1[a:b].chunk(2, dim=-1)
+            acts.append(F.silu(gate).mul_(value))
+    out = comfy.ops.linear_input_act(mlp.fc2, h1, "swiglu")
+    if acts:
+        for (a, b), act in zip(spans, acts):
+            out[a:b] += _h3_ref_lora_apply(act, lw["fc2_down"], lw["fc2_up"], lm["fc2_down"])
+    return out
+
+
+class _MiniMaxH3RefRowBlockPatch:
+    """Reversible double_block replacement applying ref-row-only LoRA to ref_img segments."""
+
+    def __init__(self, lora: MiniMaxH3RefRowLoRA, patcher: Any, index: int, expose_model: bool = False, prev_patch: Any = None) -> None:
+        self.lora = lora
+        self.patcher = patcher
+        self.index = index
+        self.expose_model = bool(expose_model)
+        self.prev_patch = prev_patch
+
+    def models(self) -> list[Any]:
+        return [self.patcher] if self.expose_model else []
+
+    def to(self, device_or_dtype: Any) -> _MiniMaxH3RefRowBlockPatch:
+        return self
+
+    def _run_ref_block(self, args: dict[str, Any], extra: dict[str, Any]) -> dict[str, torch.Tensor]:
+        x = args["img"]
+        layout = args["layout"]
+        spans = _h3_ref_row_spans(layout)
+        lm = self.lora.meta[self.index] if spans else {}
+        if not lm:
+            return extra["original_block"](args)
+        lw = self.lora.blocks[self.index]
+        to = args["transformer_options"]
+        block = extra.get("block") or to["uc_h3_ref_prune_blocks"][self.index]
+        t_emb, mod_segments, rope_freqs = args["t_emb"], args["mod_segments"], args["rope_freqs"]
+        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = block.adaln_proj(t_emb)
+        h = minimax_model._mod_scale_shift(block.norm1(x), shift_msa, scale_msa, mod_segments)
+        custom_attn = args.get("attention")
+        if custom_attn is not None:
+            attn_out = custom_attn(h, rope_freqs=rope_freqs, transformer_options=to)
+        else:
+            attn_out = _h3_ref_row_attention(block.attn, h, rope_freqs, to, spans, lw, lm)
+        x = minimax_model._mod_gate(x, gate_msa, attn_out, mod_segments)
+        h = minimax_model._mod_scale_shift(block.norm2(x), shift_mlp, scale_mlp, mod_segments)
+        return {"img": minimax_model._mod_gate(x, gate_mlp, _h3_ref_row_mlp(block.mlp, h, spans, lw, lm), mod_segments)}
+
+    def __call__(self, args: dict[str, Any], extra: dict[str, Any]) -> dict[str, torch.Tensor]:
+        if self.prev_patch is not None:
+            return self.prev_patch(args, {**extra, "original_block": lambda inner_args: self._run_ref_block(inner_args, extra)})
+        return self._run_ref_block(args, extra)
+
+
+class _PrunedPackedLayout:
+    """PackedLayout-compatible view containing only kept tokens at their original 3D RoPE coordinates."""
+
+
+def _extract_h3_ref_prune_info(payload: dict[str, Any]) -> tuple[torch.Tensor | None, list[torch.Tensor | None]] | None:
+    refs = payload.get("refs") or []
+    visual_refs = [r for r in refs if r.get("kind") in ("image", "video", "video_audio")]
+    if not visual_refs:
+        return None
+    infos = [r.get("uc_ref_prune") for r in visual_refs]
+    if all(i is None for i in infos):
+        return None
+    text_rows = next((i.get("text_rows") for i in infos if isinstance(i, dict) and i.get("text_rows") is not None), None)
+    keeps = [None if not isinstance(i, dict) else i.get("keep") for i in infos]
+    return text_rows, keeps
+
+
+def build_pruned_minimax_h3_layout(
+    text_len_kept: int,
+    latent_t: int,
+    lat_h: int,
+    lat_w: int,
+    audio_t: int,
+    keyframes: Any,
+    refs: Any,
+    text_rows: torch.Tensor | None,
+    ref_keeps: list[torch.Tensor | None],
+) -> _PrunedPackedLayout:
+    """Build a pruned MiniMax H3 PackedLayout retaining original 3D RoPE coordinates for all kept tokens."""
+    full_text = text_len_kept if text_rows is None else int(text_rows.numel())
+    full = minimax_model.PackedLayout(full_text, latent_t, lat_h, lat_w, audio_t, keyframes=keyframes, refs=refs)
+    keep = torch.ones(full.seq_len, dtype=torch.bool)
+    segments: list[tuple[str, int]] = []
+    ref_i = 0
+    for a, b, kind in full.segments:
+        if kind == "text" and text_rows is not None:
+            tr = text_rows.to(torch.bool).reshape(-1)
+            if tr.numel() != b - a:
+                raise ValueError(f"Pruned text row mask length {tr.numel()} does not match full text segment length {b - a}.")
+            keep[a:b] = tr
+        elif kind == "ref_img":
+            k = ref_keeps[ref_i] if ref_i < len(ref_keeps) else None
+            ref_i += 1
+            if k is not None:
+                flat_k = k.to(torch.bool).reshape(-1)
+                if flat_k.numel() != b - a:
+                    raise ValueError(f"Reference keep mask has {flat_k.numel()} tokens for a reference segment of {b - a} tokens.")
+                keep[a:b] = flat_k
+        segments.append((kind, int(keep[a:b].sum().item())))
+
+    lay = _PrunedPackedLayout()
+    lay.seq_len = int(keep.sum().item())
+    lay.position_ids = full.position_ids[keep]
+    img_keep = keep[full.img_pos]
+    aud_keep = keep[full.audio_pos]
+    new_index = torch.cumsum(keep.long(), dim=0) - 1
+    lay.img_pos = new_index[full.img_pos[img_keep]]
+    lay.img_update = full.img_update[img_keep]
+    lay.audio_pos = new_index[full.audio_pos[aud_keep]]
+    lay.audio_update = full.audio_update[aud_keep]
+    lay.signature = (text_len_kept, latent_t, lat_h, lat_w, audio_t)
+    off = 0
+    seg_abs: list[tuple[int, int, str]] = []
+    for kind, n in segments:
+        seg_abs.append((off, off + n, kind))
+        off += n
+    lay.segments = seg_abs
+    lay.full_seq_len = full.seq_len
+    lay.cond_keep = img_keep[~full.img_update]
+    return lay
+
+
+class _MiniMaxH3RefLoraBlocksWrapper:
+    """Expose MiniMax H3 transformer blocks to chained ref-row double_block patches."""
+
+    def __call__(self, executor, x, timestep, context, transformer_options, **kwargs):
+        options = dict(transformer_options or {})
+        options["uc_h3_ref_prune_blocks"] = executor.class_obj.blocks
+        return executor(x, timestep, context, options, **kwargs)
+
+
+def is_minimax_h3_ref_row_lora(path: str, num_blocks: int) -> bool:
+    """Zero-allocation safetensors header check detecting MiniMax H3 reference-row-only LoRAs."""
+    if not path or not str(path).lower().endswith(".safetensors") or int(num_blocks) <= 0:
+        return False
+    from unifiedefficientloader import MemoryEfficientSafeOpen
+
+    try:
+        handler = MemoryEfficientSafeOpen(path, low_memory=True)
+    except Exception:
+        return False
+    try:
+        file_meta = handler.metadata() or {}
+        has_h3_block = False
+        last_block = int(num_blocks) - 1
+        last_qkv: set[str] = set()
+        for key in handler.keys():
+            m = _H3_REF_LORA_FACTOR_RE.fullmatch(key)
+            if not m:
+                continue
+            blk_idx = int(m.group("block"))
+            if 0 <= blk_idx < num_blocks:
+                has_h3_block = True
+                if blk_idx == last_block:
+                    tail = m.group("tail")
+                    if tail in ("attn.to_q", "attn.to_k", "attn.to_v"):
+                        last_qkv.add(tail)
+        if not has_h3_block:
+            return False
+        if "gazer" in file_meta or "vlm_drop" in file_meta:
+            return True
+        # Final block having K/V without Q is a distinctive signature of reference-row-only MiniMax H3 LoRAs.
+        return ("attn.to_k" in last_qkv and "attn.to_v" in last_qkv and "attn.to_q" not in last_qkv)
+    finally:
+        handler.close()
+
+
+def apply_minimax_h3_ref_row_lora(model: Any, path: str, strength: float, *, block_filter: set[int] | None = None, whitelist: bool = True) -> Any:
+    """Attach a MiniMax H3 reference-row-only LoRA to a cloned ModelPatcher via native Core lifecycles."""
+    if float(strength) == 0.0:
+        return model
+    patched = model.clone()
+    diffusion_model = patched.get_model_object("diffusion_model") if hasattr(patched, "get_model_object") else patched.model.diffusion_model
+    if not hasattr(diffusion_model, "blocks") or not isinstance(diffusion_model, minimax_model.MiniMaxH3Model):
+        raise ValueError(f"MiniMax H3 reference-row LoRA requires a MiniMax H3 diffusion model; received {type(diffusion_model).__name__}.")
+
+    lora_mod, lora_patcher, meta = load_minimax_h3_ref_row_lora(
+        path,
+        float(strength),
+        len(diffusion_model.blocks),
+        load_device=getattr(patched, "load_device", None),
+        offload_device=getattr(patched, "offload_device", None),
+    )
+    if block_filter:
+        for blk_idx in range(len(diffusion_model.blocks)):
+            matched = blk_idx in block_filter
+            if (whitelist and not matched) or (not whitelist and matched):
+                lora_mod.meta[blk_idx] = {}
+
+    if hasattr(patched, "set_additional_models"):
+        patched.set_additional_models("uc_h3_ref_row_lora", [lora_patcher])
+    existing_dit_replaces = getattr(patched, "model_options", {}).get("transformer_options", {}).get("patches_replace", {}).get("dit", {})
+    exposed = False
+    active_blocks = 0
+    for blk_idx in range(len(diffusion_model.blocks)):
+        if lora_mod.meta[blk_idx]:
+            prev = existing_dit_replaces.get(("double_block", blk_idx))
+            if isinstance(prev, _MiniMaxH3RefRowBlockPatch):
+                prev = prev.prev_patch
+            patched.set_model_patch_replace(
+                _MiniMaxH3RefRowBlockPatch(lora_mod, lora_patcher, blk_idx, expose_model=(not exposed), prev_patch=prev),
+                "dit",
+                "double_block",
+                blk_idx,
+            )
+            exposed = True
+            active_blocks += 1
+
+    wrapper_key = f"{MINIMAX_H3_REF_PRUNE_WRAPPER_KEY}_lora_blocks"
+    if hasattr(patched, "remove_wrappers_with_key"):
+        patched.remove_wrappers_with_key(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, wrapper_key)
+    if active_blocks > 0:
+        patched.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, wrapper_key, _MiniMaxH3RefLoraBlocksWrapper())
+    logging.info(
+        "[UtilsCollection MiniMax H3 Ref-Row LoRA] Loaded '%s' (%d active blocks, %.1f MiB bf16, vlm_drop=%s).",
+        os.path.basename(path),
+        active_blocks,
+        lora_mod.bytes() / (1024.0 * 1024.0),
+        meta.get("vlm_drop", "unspecified"),
+    )
+    return patched
+
+
+class _MiniMaxH3RefPruneWrapper:
+    """Reversible DIFFUSION_MODEL wrapper applying pruned layout and condition-row narrowing."""
+
+    def __init__(self) -> None:
+        self._layout_cache: dict[Any, tuple[_PrunedPackedLayout, Any, tuple[Any, ...]]] = {}
+
+    def clear_cache(self) -> None:
+        self._layout_cache.clear()
+
+    def __call__(self, executor, x, timestep, context, transformer_options, minimax_payload=None, **kwargs):
+        payload = minimax_payload or {}
+        options = dict(transformer_options or {})
+
+        info = _extract_h3_ref_prune_info(payload)
+        if info is None:
+            return executor(x, timestep, context, options, minimax_payload=minimax_payload, **kwargs)
+
+        video_x = x[0] if isinstance(x, (list, tuple)) else x
+        audio_x = x[1] if isinstance(x, (list, tuple)) and len(x) > 1 else None
+        lat_t = int(video_x.shape[2])
+        lat_h = (int(video_x.shape[3]) + 1) // 2 * 2
+        lat_w = (int(video_x.shape[4]) + 1) // 2 * 2
+        audio_t = int(audio_x.shape[-1]) if audio_x is not None else 0
+        text_rows, keeps = info
+        kfs_sig = tuple((kf.get("resolved_frame_index"), None if kf.get("latent") is None else tuple(kf["latent"].shape), None if kf.get("audio_latent") is None else tuple(kf["audio_latent"].shape)) for kf in (payload.get("keyframes") or ()))
+        refs_sig = tuple((r.get("kind"), r.get("latent_t"), r.get("latent_h"), r.get("latent_w"), r.get("ref_audio_t")) for r in (payload.get("refs") or ()))
+        keeps_sig = tuple(None if k is None else (id(k), tuple(k.shape)) for k in keeps)
+        cache_key = (int(context.shape[1]), lat_t, lat_h, lat_w, audio_t, kfs_sig, refs_sig, None if text_rows is None else id(text_rows), keeps_sig)
+
+        cached = self._layout_cache.get(cache_key)
+        if cached is not None and cached[1] is text_rows and len(cached[2]) == len(keeps) and all(a is b for a, b in zip(cached[2], keeps)):
+            lay = cached[0]
+        else:
+            lay = build_pruned_minimax_h3_layout(int(context.shape[1]), lat_t, lat_h, lat_w, audio_t, payload.get("keyframes"), payload.get("refs"), text_rows, keeps)
+            if len(self._layout_cache) >= 8:
+                self._layout_cache.pop(next(iter(self._layout_cache)))
+            # Retain references to the small boolean keep masks while cached so Python cannot reuse their object ids.
+            self._layout_cache[cache_key] = (lay, text_rows, tuple(keeps))
+
+        new_payload = dict(payload)
+        new_payload["layout"] = lay
+        new_payload["_uc_ref_prune_cond_keep"] = lay.cond_keep
+        return executor(x, timestep, context, options, minimax_payload=new_payload, **kwargs)
+
+
+def _install_minimax_h3_ref_cond_rows_patch(patched: Any, diffusion_model: Any) -> None:
+    """Install a reversible native ModelPatcher object patch narrowing _cond_video_rows when pruned."""
+    orig = patched.get_model_object("diffusion_model._cond_video_rows") if hasattr(patched, "get_model_object") else getattr(diffusion_model, "_cond_video_rows", None)
+    if orig is None or getattr(orig, "_uc_ref_prune_wrapped", False):
+        return
+
+    def _narrowed_cond_video_rows(self_dm, p, device):
+        rows = orig(p, device)
+        if rows is None or not isinstance(p, dict):
+            return rows
+        cond_keep = p.get("_uc_ref_prune_cond_keep")
+        if cond_keep is None:
+            return rows
+        return rows[cond_keep.to(rows.device)]
+
+    _narrowed_cond_video_rows._uc_ref_prune_wrapped = True
+    patched.add_object_patch("diffusion_model._cond_video_rows", types.MethodType(_narrowed_cond_video_rows, diffusion_model))
+
+
+def patch_minimax_h3_ref_token_pruner(model: Any, enabled: bool = True) -> Any:
+    """Patch a MiniMax H3 model to drop pruned reference tokens during denoising."""
+    if not enabled:
+        return model
+
+    patched = model.clone()
+    diffusion_model = patched.get_model_object("diffusion_model") if hasattr(patched, "get_model_object") else patched.model.diffusion_model
+    if not hasattr(diffusion_model, "blocks") or not isinstance(diffusion_model, minimax_model.MiniMaxH3Model):
+        raise ValueError(f"MiniMax H3 Reference Token Pruner requires a MiniMax H3 diffusion model; received {type(diffusion_model).__name__}.")
+
+    _install_minimax_h3_ref_cond_rows_patch(patched, diffusion_model)
+    wrapper = _MiniMaxH3RefPruneWrapper()
+    if hasattr(patched, "remove_wrappers_with_key"):
+        patched.remove_wrappers_with_key(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, MINIMAX_H3_REF_PRUNE_WRAPPER_KEY)
+    patched.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, MINIMAX_H3_REF_PRUNE_WRAPPER_KEY, wrapper)
+    if hasattr(patched, "add_callback_with_key"):
+        patched.add_callback_with_key(comfy.patcher_extension.CallbacksMP.ON_CLEANUP, MINIMAX_H3_REF_PRUNE_WRAPPER_KEY, lambda _mp: wrapper.clear_cache())
     return patched

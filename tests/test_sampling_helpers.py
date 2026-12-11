@@ -32,7 +32,7 @@ from utils_collection_sampling_test.helpers.sampling_helpers import (
     strip_stale_keyframes,
 )
 from utils_collection_sampling_test.helpers.scheduler_helpers import dmad_scheduler, register_scheduler_handlers
-from utils_collection_sampling_test.nodes.sampling_nodes import UC_H3LoopSampler, UC_H3RefVideoSegments, UC_SamplerDMADReNoise
+from utils_collection_sampling_test.nodes.sampling_nodes import UC_H3LoopSampler, UC_H3RefVideoSegments, UC_SamplerDMADReNoise, UC_UnifiedNoise
 from utils_collection_sampling_test.nodes.scheduler_nodes import UC_DMADSchedule
 
 
@@ -105,6 +105,7 @@ def test_plan_h3_schedule_spans_and_records():
 def test_prepare_chunk_guider_isolation():
 
     class FakeGuider:
+
         def __init__(self):
             self.original_conds = {"positive": [["p0", {}]], "negative": [["n0", {}]]}
             self.model_options = {}
@@ -124,11 +125,44 @@ def test_prepare_chunk_guider_isolation():
 
 
 def test_strip_stale_keyframes():
+    from utils_collection_sampling_test.helpers.sampling_helpers import slice_chunk_ref_videos
+
     cond = [[torch.zeros([1, 10, 64]), {"minimax_keyframes": [{"fake": 1}], "keep_me": "yes"}], [torch.zeros([1, 10, 64]), {"other": 123}]]
     stripped = strip_stale_keyframes(cond)
     assert "minimax_keyframes" not in stripped[0][1]
     assert stripped[0][1]["keep_me"] == "yes"
     assert stripped[1][1]["other"] == 123
+
+    # Full-length video_audio ref slices to chunk bounds (including uc_ref_prune keep mask); short image ref stays intact
+    keep_mask = torch.zeros(12, 2, 2, dtype=torch.bool)
+    keep_mask[6, 1, 0] = True
+    ref_cond = [[torch.zeros([1, 10, 64]), {
+        "minimax_refs": [
+            {
+                "kind": "video_audio",
+                "latent": torch.randn(1, 4, 12, 2, 2),
+                "latent_t": 12,
+                "audio_latent": torch.randn(1, 2, 2, 24),
+                "ref_audio_t": 24,
+                "uc_ref_prune": {
+                    "keep": keep_mask
+                },
+            },
+            {
+                "kind": "image",
+                "latent": torch.randn(1, 4, 2, 2, 2),
+                "latent_t": 2
+            },
+        ]
+    }]]
+    sliced = slice_chunk_ref_videos(ref_cond, 5, 12, 10, 24, 12)
+    assert sliced[0][1]["minimax_refs"][0]["latent_t"] == 7
+    assert sliced[0][1]["minimax_refs"][0]["ref_audio_t"] == 14
+    assert sliced[0][1]["minimax_refs"][0]["uc_ref_prune"]["keep"].shape == (7, 2, 2)
+    assert torch.equal(sliced[0][1]["minimax_refs"][0]["uc_ref_prune"]["keep"], keep_mask[5:12])
+    assert sliced[0][1]["minimax_refs"][1]["latent_t"] == 2
+    assert ref_cond[0][1]["minimax_refs"][0]["latent_t"] == 12
+    assert ref_cond[0][1]["minimax_refs"][0]["uc_ref_prune"]["keep"].shape == (12, 2, 2)
 
 
 def test_start_sampling_loop_mock():
@@ -138,6 +172,7 @@ def test_start_sampling_loop_mock():
     cond = [[torch.zeros([1, 5, 16]), {}]]
 
     class MockGuider:
+
         def __init__(self):
             self.original_conds = {"positive": cond, "negative": None}
             self.model_options = {}
@@ -193,6 +228,7 @@ def test_h3_source_audio_is_encoded_pinned_and_returned_cleanly():
     cond = [[torch.zeros([1, 5, 16]), {}]]
 
     class MockGuider:
+
         def __init__(self):
             self.original_conds = {"positive": cond, "negative": None}
             self.model_options = {}
@@ -248,6 +284,7 @@ def test_h3_loop_sampler_execute_handles_all_input_variants():
     multi_cond = [single_cond, single_cond]
 
     class FakeModel:
+
         def __init__(self):
             self.model_options = {}
 
@@ -261,6 +298,7 @@ def test_h3_loop_sampler_execute_handles_all_input_variants():
             return torch.float16
 
     class MockGuider:
+
         def __init__(self):
             self.original_conds = {"positive": single_cond, "negative": None}
             self.model_options = {}
@@ -327,6 +365,12 @@ def test_node_schema():
     assert seg_schema.outputs[8].is_output_list is True
     assert seg_schema.outputs[9].id == "durations"
     assert seg_schema.outputs[9].is_output_list is True
+    assert seg_schema.outputs[10].id == "scene_cuts_list"
+    assert seg_schema.outputs[10].is_output_list is True
+    assert seg_schema.outputs[10].tooltip
+    assert seg_schema.outputs[11].id == "scene_cuts"
+    assert seg_schema.outputs[11].is_output_list is False
+    assert seg_schema.outputs[11].tooltip
 
     # Test split_h3_video_components_into_segments with megapixels=0.0 preserves resolution
     import types
@@ -339,9 +383,13 @@ def test_node_schema():
     assert out_w == 120
     assert out_h == 60
 
-    # Test UC_H3RefVideoSegments.execute returns durations list
+    # Test UC_H3RefVideoSegments.execute returns durations list, scene_cuts_list, full-video scene_cuts, and UI range preview
     seg_out = UC_H3RefVideoSegments.execute(vid, megapixels=0.0, segment_count=1, enable_whisper=False)
-    assert len(seg_out.args) == 10
+    assert len(seg_out.args) == 12
+    assert seg_out.args[10] == ["[]"]
+    assert seg_out.args[11] == "[]"
+    assert seg_out.ui == {"h3_reference_range": [{"start_frame": 0, "source_end_frame": 23, "length": 39, "padded_frames": 15, "source_seconds": 1.0, "segment_count": 1, "width": 120, "height": 60}]}
+    assert UC_H3RefVideoSegments.IS_CHANGED(vid, overlap_duration="0.92s (22 frames)") != UC_H3RefVideoSegments.IS_CHANGED(vid, overlap_duration="0.21s (5 frames)")
     durations = seg_out.args[9]
     assert isinstance(durations, list)
     assert durations == [float(l) / 24.0 for l in seg_out.args[4]]
@@ -381,6 +429,54 @@ def test_node_schema():
     with av.open(src_buf, mode="r") as container:
         keyframe_indices = [idx for idx, packet in enumerate(container.demux(container.streams.video[0])) if packet.pts is not None and packet.is_keyframe]
     assert 0 in keyframe_indices and 10 in keyframe_indices
+
+    # Verify trim_video_list_overlap trims leading overlap frames/audio from video_list[1:] only
+    f_trim, a_trim, _, _, l_trim, v_trim, _, _, _ = split_h3_video_components_into_segments(vid_200, megapixels=0.0, overlap_frames=5, enable_whisper=False, return_trim_metadata=True, trim_video_list_overlap=True)
+    assert l_trim == [124, 90]
+    assert f_trim[0].shape[0] == 124 and f_trim[1].shape[0] == 90
+    assert a_trim[1]["waveform"].shape[-1] == ((round(90 / 24 * 32000) + 799) // 800) * 800
+    assert v_trim[0].get_components().images.shape[0] == 124
+    assert v_trim[1].get_components().images.shape[0] == 85
+    assert getattr(v_trim[1], "_uc_overlap_frames", None) == 0
+
+    # Verify scene_cut_snap snaps strictly to neighboring 17k+5 candidates within tolerance, handles dark cuts, and rejects single-frame flashes
+    frames_345 = torch.zeros(345, 32, 32, 3)
+    frames_345[:154, :, :16, 0] = 0.08
+    frames_345[:154, :, 16:, 2] = 0.05
+    frames_345[154:, :16, :, 1] = 0.09  # dark-to-dark cut at f154 -> 4 frames from f158 (175 - 17)
+    frames_345[154:, 16:, :, 0] = 0.04
+    frames_345[192] = 1.0  # single-frame white flash right on candidate f192 (must be rejected)
+    vid_345 = types.SimpleNamespace(get_components=lambda: types.SimpleNamespace(images=frames_345, frame_rate=24, audio=None))
+    _, _, _, _, l_off, _, _, _, _ = split_h3_video_components_into_segments(vid_345, megapixels=0.0, segment_count=2, overlap_frames=5, enable_whisper=False, return_trim_metadata=True, scene_cut_snap="disabled")
+    assert l_off == [175, 175]
+    _, _, _, _, l_2f, _, _, _, _ = split_h3_video_components_into_segments(vid_345, megapixels=0.0, segment_count=2, overlap_frames=5, enable_whisper=False, return_trim_metadata=True, scene_cut_snap="±2 frames (0.08s)")
+    assert l_2f == [175, 175]
+    _, _, _, _, l_4f, _, _, _, trail_4f = split_h3_video_components_into_segments(vid_345, megapixels=0.0, segment_count=2, overlap_frames=5, enable_whisper=False, return_trim_metadata=True, scene_cut_snap="±4 frames (0.17s)")
+    assert l_4f == [158, 192]
+    assert trail_4f == [0, 0]
+
+    # Verify scene_cuts_list reports real cut timestamps aligned to video_list and scene_cuts matches full unsegmented video even across snapped seam boundaries
+    cut_seg_out = UC_H3RefVideoSegments.execute(vid_345, megapixels=0.0, segment_count=2, overlap_duration="0.21s (5 frames)", enable_whisper=False)
+    assert cut_seg_out.args[10] == [f"[{round(154 / 24.0, 3)}]", "[]"]
+    assert cut_seg_out.args[11] == f"[{round(154 / 24.0, 3)}]"
+    snapped_seg_out = UC_H3RefVideoSegments.execute(vid_345, megapixels=0.0, segment_count=2, overlap_duration="0.21s (5 frames)", enable_whisper=False, scene_cut_snap="±4 frames (0.17s)", trim_video_list_overlap=True)
+    full_unseg_out = UC_H3RefVideoSegments.execute(vid_345, megapixels=0.0, segment_count=1, enable_whisper=False)
+    assert snapped_seg_out.args[10] == ["[]", "[]"]
+    assert snapped_seg_out.args[11] == full_unseg_out.args[11] == f"[{round(154 / 24.0, 3)}]"
+
+    # Verify scene_cut_min_gap_seconds defaults to 0.71s (17 H3 frames), collapses close-gap detections to the strongest peak, and drops edge micro-shots
+    frames_close = torch.zeros(72, 32, 32, 3)
+    frames_close[:6, :, :, 2] = 0.60  # edge micro-shot at f6 (< 17 frames from start)
+    frames_close[6:24, :, :, 0] = 0.25  # red-tinted scene A
+    frames_close[24:30, :, :, 1] = 0.45  # brief mid-strength green transition at f24 (6 frames = 0.25s)
+    frames_close[30:, :, :, 2] = 0.95  # strong bright blue scene B at f30
+    frames_close[30:, :16, :, 0] = 0.90
+    vid_close = types.SimpleNamespace(get_components=lambda: types.SimpleNamespace(images=frames_close, frame_rate=24, audio=None))
+    raw_gap_out = UC_H3RefVideoSegments.execute(vid_close, megapixels=0.0, segment_count=1, enable_whisper=False, scene_cut_min_gap_seconds=0.0)
+    nms_gap_out = UC_H3RefVideoSegments.execute(vid_close, megapixels=0.0, segment_count=1, enable_whisper=False)
+    assert raw_gap_out.args[10] == ["[0.25,1.0,1.25]"]
+    assert nms_gap_out.args[10] == ["[1.25]"]
+    assert UC_H3RefVideoSegments.IS_CHANGED(vid_close, scene_cut_min_gap_seconds=0.0) != UC_H3RefVideoSegments.IS_CHANGED(vid_close, scene_cut_min_gap_seconds=0.71)
 
 
 def test_dmad_scheduler_exact_values():
@@ -476,3 +572,63 @@ def test_dmad_sampler_node_and_registration():
     register_scheduler_handlers()
     assert "dmad" in comfy.samplers.SCHEDULER_HANDLERS
     assert "dmad" in comfy.samplers.SCHEDULER_NAMES
+
+
+def test_unified_noise_nested_and_standard_contracts():
+    """Verify UC_UnifiedNoise schema, tooltips, determinism, unit variance, and NestedTensor + standard tensor support."""
+    schema = UC_UnifiedNoise.define_schema()
+    assert schema.node_id == "UC_UnifiedNoise"
+    assert all(inp.tooltip for inp in schema.inputs)
+    assert all(out.tooltip for out in schema.outputs)
+
+    # Standard 4D image latent across all 17 AdvancedNoise-parity options
+    img_latent = {"samples": torch.zeros(1, 16, 32, 32)}
+    noise_opt_keys = [opt.key for opt in schema.inputs[1].options]
+    assert noise_opt_keys == [
+        "fractal",
+        "gaussian",
+        "gaussian_backwards",
+        "uniform",
+        "pyramid-cascade_B",
+        "pyramid-interpolated",
+        "pyramid-bilinear",
+        "pyramid-bicubic",
+        "pyramid-nearest",
+        "hires-pyramid-bilinear",
+        "hires-pyramid-bicubic",
+        "hires-pyramid-nearest",
+        "brownian",
+        "laplacian",
+        "studentt",
+        "wavelet",
+        "perlin",
+    ]
+    for mode_key in noise_opt_keys:
+        payload = {"noise_type": mode_key}
+        if mode_key == "fractal":
+            payload.update({"alpha": 1.0, "k": 1.0})
+        elif mode_key == "studentt":
+            payload["df"] = 5.0
+        elif mode_key == "perlin":
+            payload.update({"scale": 4.0, "octaves": 3})
+        gen = UC_UnifiedNoise.execute(noise_seed=42, noise_type=payload).result[0]
+        n1 = gen.generate_noise(img_latent)
+        n2 = gen.generate_noise(img_latent)
+        assert isinstance(n1, torch.Tensor) and n1.shape == (1, 16, 32, 32)
+        assert torch.allclose(n1, n2)
+        assert abs(float(n1.mean())) < 0.15
+        assert 0.85 < float(n1.std()) < 1.15
+
+    # Joint NestedTensor (MiniMax H3 video 5D + audio 4D) with temporal coherence and audio_noise_mode
+    vid_t = torch.zeros(1, 24, 7, 16, 16)
+    aud_t = torch.zeros(1, 32, 2, 40)
+    nested_latent = {"samples": NestedTensor((vid_t, aud_t))}
+    gen_nested = UC_UnifiedNoise.execute(noise_seed=123, noise_type={"noise_type": "pyramid-bilinear"}, audio_noise_mode="gaussian", temporal_coherence=0.5).result[0]
+    out_nested = gen_nested.generate_noise(nested_latent)
+    assert isinstance(out_nested, NestedTensor)
+    n_vid, n_aud = out_nested.unbind()
+    assert n_vid.shape == vid_t.shape and n_aud.shape == aud_t.shape
+    assert 0.85 < float(n_vid.std()) < 1.15 and 0.85 < float(n_aud.std()) < 1.15
+    # Temporal coherence > 0 creates positive lag-1 frame correlation on video
+    frame_corr = float((n_vid[:, :, 0] * n_vid[:, :, 1]).mean())
+    assert frame_corr > 0.25

@@ -4,7 +4,6 @@ import types
 
 import torch
 
-
 CUSTOM_NODE_ROOT = pathlib.Path(__file__).parents[1]
 PACKAGE_NAME = "utils_collection_parameter_test"
 package = types.ModuleType(PACKAGE_NAME)
@@ -16,9 +15,9 @@ from comfy.cli_args import args as cli_args
 prior_cpu = cli_args.cpu
 cli_args.cpu = True
 try:
-    from utils_collection_parameter_test.nodes import parameter_nodes
     from utils_collection_parameter_test.helpers.helper_functions import AspectRatio
     from utils_collection_parameter_test.helpers.parameter_helpers import select_video_resolution
+    from utils_collection_parameter_test.nodes import parameter_nodes
 finally:
     cli_args.cpu = prior_cpu
 
@@ -34,7 +33,7 @@ def test_image_scale_picker_schema_uses_smooth_default_and_positive_scale():
     assert "upscale_by" not in outputs["upscaled_image"].tooltip
 
 
-def test_video_resolution_selector_uses_nominal_megapixel_target_with_ratio_tolerance():
+def test_video_resolution_selector_lands_near_the_megapixel_target():
     width, height = select_video_resolution(
         16,
         9,
@@ -48,27 +47,12 @@ def test_video_resolution_selector_uses_nominal_megapixel_target_with_ratio_tole
     assert width % 32 == height % 32 == 0
 
 
-def test_video_resolution_selector_uses_middle_band_video_rungs():
-    selected = {
-        megapixels: select_video_resolution(
-            16,
-            9,
-            megapixels=megapixels,
-            multiple=32,
-            minimum=256,
-            maximum=4096,
-        )
-        for megapixels in (0.3, 0.4, 0.5, 0.6, 0.7, 0.8)
-    }
-
-    assert selected == {
-        0.3: (768, 416),
-        0.4: (864, 480),
-        0.5: (1024, 576),
-        0.6: (1024, 576),
-        0.7: (1152, 672),
-        0.8: (1152, 672),
-    }
+def test_video_resolution_selector_prefers_exact_aspect_over_pixel_count():
+    # 0.602 MP sits nearer 672x864 or 704x896 in pixels, but both are ~4% off 3:4.
+    assert select_video_resolution(3, 4, megapixels=0.602, multiple=32, minimum=256, maximum=4096) == (672, 896)
+    assert select_video_resolution(4, 3, megapixels=0.602, multiple=32, minimum=256, maximum=4096) == (896, 672)
+    # A target below the minimum scales the whole size up rather than clamping only the short side.
+    assert select_video_resolution(3, 1, megapixels=0.1, multiple=32, minimum=256, maximum=4096) == (768, 256)
 
 
 def test_video_resolution_selector_schema_defaults_to_video_multiple():
@@ -89,7 +73,29 @@ def test_video_resolution_selector_returns_resolution_preview():
     )
 
     assert output.result == (864, 480, 226)
-    assert output.ui == {"resolution": ("864×480 · 226 frames",)}
+    assert output.ui == {"resolution": ("864×480 · 226 frames", )}
+
+
+def test_h3_video_duration_node_snaps_to_h3_grid():
+    schema = parameter_nodes.UC_H3VideoDuration.define_schema()
+    assert schema.node_id == "UC_H3VideoDuration"
+    assert all(inp.tooltip for inp in schema.inputs)
+    assert all(out.tooltip for out in schema.outputs)
+
+    output = parameter_nodes.UC_H3VideoDuration.execute(duration_seconds=5.0)
+    assert output.result == (round(124 / 24.0, 5), 124)
+    assert output.ui == {"resolution": ("5.17 s · 124 frames", )}
+
+
+def test_h3_megapixels_node_snaps_to_step():
+    schema = parameter_nodes.UC_H3Megapixels.define_schema()
+    assert schema.node_id == "UC_H3Megapixels"
+    assert all(inp.tooltip for inp in schema.inputs)
+    assert all(out.tooltip for out in schema.outputs)
+
+    output = parameter_nodes.UC_H3Megapixels.execute(megapixels=0.56)
+    assert output.result == (0.5625, )
+    assert output.ui == {"resolution": ("0.5625 MP", )}
 
 
 def test_regular_resolution_selector_returns_resolution_preview():
@@ -101,13 +107,11 @@ def test_regular_resolution_selector_returns_resolution_preview():
     )
 
     assert output.result == (864, 480)
-    assert output.ui == {"resolution": ("864×480",)}
+    assert output.ui == {"resolution": ("864×480", )}
 
 
 def test_resolution_preview_frontend_is_display_only_and_live():
-    frontend = (CUSTOM_NODE_ROOT / "web" / "resolution_preview.js").read_text(
-        encoding="utf-8"
-    )
+    frontend = (CUSTOM_NODE_ROOT / "web" / "resolution_preview.js").read_text(encoding="utf-8")
 
     assert "onDrawForeground" in frontend
     assert "onWidgetChanged" in frontend
@@ -174,7 +178,7 @@ def test_video_resolution_and_length_picker():
     inputs = {value.id: value for value in schema.inputs}
     assert "video" in inputs and "image" in inputs and "use_video_duration" in inputs
     assert len(schema.outputs) == 6
-    assert schema.outputs[4].display_name == "Duration (s)"
+    assert schema.outputs[4].display_name == "duration_s"
     assert schema.outputs[5].id == "audio"
 
     # Standalone execution
@@ -188,7 +192,7 @@ def test_video_resolution_and_length_picker():
     assert (width, height, length) == (1360, 768, 124)
     assert image_out.shape == (1, 768, 1360, 3)
     assert audio is None
-    assert output.ui == {"resolution": ("1360×768 · 124 frames · 5.17 s",)}
+    assert output.ui == {"resolution": ("1360×768 · 124 frames · 5.17 s", )}
 
     # Execution with input frames and duration
     mock_frames = torch.zeros(48, 100, 200, 3)

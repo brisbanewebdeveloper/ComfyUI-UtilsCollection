@@ -5,12 +5,8 @@ import {
   resolutionPreviewMinimumSize,
 } from "./resolution_preview_layout.js";
 
-const VIDEO_MIDDLE_BAND_RESOLUTIONS = {
-  "7:3": [[896, 384], [1120, 480], [1280, 544]],
-  "16:9": [[768, 416], [864, 480], [1024, 576], [1152, 672]],
-  "16:10": [[768, 480], [1024, 640]],
-  "4:3": [[640, 480], [768, 576], [864, 672], [1024, 768]],
-};
+// Matches VIDEO_RATIO_ERROR_BAND in helpers/parameter_helpers.py.
+const VIDEO_RATIO_ERROR_BAND = 0.005;
 
 function gcd(left, right) {
   while (right) [left, right] = [right, left % right];
@@ -57,58 +53,49 @@ function regularResolution(ratioWidth, ratioHeight, megapixels, multiple, minimu
   return [width, height];
 }
 
-function videoResolution(ratioWidth, ratioHeight, megapixels, multiple, minimum) {
+// Mirrors select_video_resolution in helpers/parameter_helpers.py: round one
+// side of the exact-ratio size down and up to the multiple, round its
+// exact-ratio partner down and up, do the same from the other side, keep the
+// exact-ratio size if there is one, else rank aspect error in 0.5% bands and
+// break ties by distance from the pixel target. Returns null when the ratio
+// cannot fit between the minimum and maximum (the backend raises).
+// maximum defaults to ComfyUI's nodes.MAX_RESOLUTION, which the backend passes.
+function videoResolution(ratioWidth, ratioHeight, megapixels, multiple, minimum, maximum = 16384) {
   const divisor = gcd(ratioWidth, ratioHeight);
   ratioWidth /= divisor;
   ratioHeight /= divisor;
-  const landscape = ratioWidth >= ratioHeight;
-  const landscapeRatio = landscape
-    ? [ratioWidth, ratioHeight]
-    : [ratioHeight, ratioWidth];
+  const lowest = Math.ceil(minimum / multiple) * multiple;
+  const highest = Math.floor(maximum / multiple) * multiple;
   const targetPixels = megapixels * 1024 * 1024;
-  const middleBand = VIDEO_MIDDLE_BAND_RESOLUTIONS[landscapeRatio.join(":")];
-  if (megapixels >= 0.3 && megapixels <= 0.8 && middleBand) {
-    const candidates = middleBand
-      .map(([width, height]) => (landscape ? [width, height] : [height, width]))
-      .filter(([width, height]) => (
-        width % multiple === 0
-        && height % multiple === 0
-        && width >= minimum
-        && height >= minimum
-      ));
-    if (candidates.length) {
-      return candidates.reduce((best, candidate) => (
-        Math.abs(candidate[0] * candidate[1] - targetPixels)
-          < Math.abs(best[0] * best[1] - targetPixels)
-          ? candidate
-          : best
-      ));
-    }
-  }
-
-  const anchorRatio = landscape ? ratioWidth : ratioHeight;
-  const companionRatio = landscape ? ratioHeight : ratioWidth;
-  const anchorStep = lcm(multiple, anchorRatio);
-  const minimumAnchor = Math.ceil(minimum / anchorStep) * anchorStep;
-  const maximum = 8192;
+  const smallestScale = lowest / Math.min(ratioWidth, ratioHeight);
+  const largestScale = highest / Math.max(ratioWidth, ratioHeight);
+  if (smallestScale > largestScale) return null;
+  const scale = Math.min(Math.max(Math.sqrt(targetPixels / (ratioWidth * ratioHeight)), smallestScale), largestScale);
+  const alignedSides = (ideal) => [...new Set([
+    Math.floor(ideal / multiple) * multiple,
+    Math.ceil(ideal / multiple) * multiple,
+  ].map((side) => Math.min(Math.max(side, lowest), highest)))];
+  const candidateKey = ([width, height]) => {
+    const crossWidth = width * ratioHeight;
+    const crossHeight = height * ratioWidth;
+    const ratioError = Math.max(crossWidth, crossHeight) / Math.min(crossWidth, crossHeight);
+    const ratioBand = Math.floor((ratioError - 1) / VIDEO_RATIO_ERROR_BAND);
+    return [crossWidth !== crossHeight ? 1 : 0, ratioBand, Math.abs(width * height - targetPixels), width, height];
+  };
   let best;
   let bestKey;
-  for (let anchor = minimumAnchor; anchor <= maximum; anchor += anchorStep) {
-    const idealCompanion = (anchor * companionRatio) / anchorRatio;
-    const companions = new Set([
-      Math.floor(idealCompanion / multiple) * multiple,
-      Math.ceil(idealCompanion / multiple) * multiple,
-    ]);
-    for (const companion of companions) {
-      if (companion < minimum || companion > maximum) continue;
-      const [width, height] = landscape ? [anchor, companion] : [companion, anchor];
-      const megapixelError = Math.abs(width * height - targetPixels) / targetPixels;
-      const ratioError = Math.abs((width / height) / (ratioWidth / ratioHeight) - 1);
-      const key = [megapixelError, ratioError, width, height];
-      if (!bestKey || compareKeys(key, bestKey) < 0) {
-        best = [width, height];
-        bestKey = key;
-      }
+  const candidates = [];
+  for (const width of alignedSides(ratioWidth * scale)) {
+    for (const height of alignedSides((width * ratioHeight) / ratioWidth)) candidates.push([width, height]);
+  }
+  for (const height of alignedSides(ratioHeight * scale)) {
+    for (const width of alignedSides((height * ratioWidth) / ratioHeight)) candidates.push([width, height]);
+  }
+  for (const candidate of candidates) {
+    const key = candidateKey(candidate);
+    if (!bestKey || compareKeys(key, bestKey) < 0) {
+      best = candidate;
+      bestKey = key;
     }
   }
   return best;
@@ -166,7 +153,26 @@ function resolveConnectedImageDimensions(node, inputName = "image") {
 }
 
 function updatePreview(node, backendValue) {
-  if (node.__ucH3ReferenceVideo) {
+  if (node.__ucH3ReferenceVideo || node.__ucH3RefVideoSegments) {
+    if (node.__ucH3RefVideoSegments && !backendValue) {
+      const segCount = widgetIsLinked(node, "segment_count") ? null : Number(widgetValue(node, "segment_count") ?? 0);
+      if (segCount === 1) {
+        const range = h3ReferenceFrameRange(
+          widgetIsLinked(node, "start_at_timestamp") ? null : Number(widgetValue(node, "start_at_timestamp")),
+          widgetIsLinked(node, "duration_seconds") ? null : Number(widgetValue(node, "duration_seconds")),
+          node.__ucH3SourceSeconds ?? null,
+          1,
+          0,
+        );
+        node.__ucResolutionPreview = `start frame ${range.start ?? "…"} · end frame ${range.end ?? "…"} · ${range.length ?? "…"} frames${range.padding ? ` (${range.padding} padded)` : ""}`;
+      } else {
+        const startTs = widgetIsLinked(node, "start_at_timestamp") ? null : Number(widgetValue(node, "start_at_timestamp"));
+        const startFrame = startTs !== null && Number.isFinite(startTs) && startTs >= 0 ? Math.round(startTs * 24) : null;
+        node.__ucResolutionPreview = `start frame ${startFrame ?? "…"} · ${segCount !== null && segCount > 0 ? `${segCount} seg` : "auto seg"}`;
+      }
+      fitPreview(node);
+      return;
+    }
     const range = backendValue ?? h3ReferenceFrameRange(
       widgetIsLinked(node, "start_at_timestamp") ? null : Number(widgetValue(node, "start_at_timestamp")),
       widgetIsLinked(node, "duration_seconds") ? null : Number(widgetValue(node, "duration_seconds")),
@@ -174,12 +180,26 @@ function updatePreview(node, backendValue) {
       widgetIsLinked(node, "segment_count") ? null : Number(widgetValue(node, "segment_count") ?? 0),
       widgetIsLinked(node, "segment_index") ? null : Number(widgetValue(node, "segment_index") ?? 0),
     );
-    node.__ucResolutionPreview = `start frame ${range.start ?? "…"} · end frame ${range.end ?? "…"} · ${range.length ?? "…"} frames${range.padding ? ` (${range.padding} padded)` : ""}`;
+    const dimsPart = range.width && range.height ? `${range.width}×${range.height} · ` : "";
+    const segPart = range.segments ? `${range.segments} seg · ` : "";
+    node.__ucResolutionPreview = `${dimsPart}start frame ${range.start ?? "…"} · end frame ${range.end ?? "…"} · ${segPart}${range.length ?? "…"} frames${range.padding ? ` (${range.padding} padded)` : ""}`;
     fitPreview(node);
     return;
   }
   if (backendValue !== undefined) {
     node.__ucResolutionPreview = String(Array.isArray(backendValue) ? backendValue[0] : backendValue);
+  } else if (node.__ucH3VideoDuration) {
+    if (widgetIsLinked(node, "duration_seconds")) return;
+    const raw = Number(widgetValue(node, "duration_seconds"));
+    const length = h3VideoLengthFromSeconds(raw);
+    const snapped = length / 24;
+    node.__ucResolutionPreview = `${snapped.toFixed(2)} s · ${length} frames`;
+  } else if (node.__ucH3Megapixels) {
+    if (widgetIsLinked(node, "megapixels")) return;
+    const raw = Number(widgetValue(node, "megapixels"));
+    const clamped = Math.min(16, Math.max(0, Number.isFinite(raw) ? raw : 0.5625));
+    const snapped = Number((Math.round(clamped / 0.0125) * 0.0125).toFixed(4));
+    node.__ucResolutionPreview = `${snapped.toFixed(4)} MP`;
   } else {
     let ratio = ratioFromValue(widgetValue(node, "aspect_ratio"));
     if (node.__ucVideoLengthPicker) {
@@ -195,9 +215,11 @@ function updatePreview(node, backendValue) {
     const multiple = Number(widgetValue(node, "multiple"));
     const minimum = Number(widgetValue(node, "minimum")) || 256;
     if (!ratio || !megapixels || !multiple) return;
-    const [width, height] = node.__ucVideoResolutionSelector
+    const size = node.__ucVideoResolutionSelector
       ? videoResolution(...ratio, megapixels, multiple, minimum)
       : regularResolution(...ratio, megapixels, multiple, minimum);
+    if (!size) return;
+    const [width, height] = size;
     const length = (node.__ucVideoResolutionSelector || node.__ucVideoLengthPicker) && !widgetIsLinked(node, "duration_seconds")
       ? h3VideoLengthFromSeconds(Number(widgetValue(node, "duration_seconds")))
       : null;
@@ -216,7 +238,7 @@ function updatePreview(node, backendValue) {
 app.registerExtension({
   name: "ComfyUI.UtilsCollection.ResolutionPreview",
   async beforeRegisterNodeDef(nodeType, nodeData) {
-    if (!["UC_ResolutionSelectorExtended", "UC_VideoResolutionSelector", "UC_VideoResolutionAndLengthPicker", "UC_MiniMaxH3RefVid", "UC_H3RefVideoSegments"].includes(nodeData.name)) return;
+    if (!["UC_ResolutionSelectorExtended", "UC_VideoResolutionSelector", "UC_VideoResolutionAndLengthPicker", "UC_MiniMaxH3RefVid", "UC_H3RefVideoSegments", "UC_H3VideoDuration", "UC_H3Megapixels"].includes(nodeData.name)) return;
 
     const computeSize = nodeType.prototype.computeSize;
     nodeType.prototype.computeSize = function (out) {
@@ -238,8 +260,23 @@ app.registerExtension({
       this.__ucVideoLengthPicker = nodeData.name === "UC_VideoResolutionAndLengthPicker";
       this.__ucH3ReferenceVideo = nodeData.name === "UC_MiniMaxH3RefVid";
       this.__ucH3RefVideoSegments = nodeData.name === "UC_H3RefVideoSegments";
+      this.__ucH3VideoDuration = nodeData.name === "UC_H3VideoDuration";
+      this.__ucH3Megapixels = nodeData.name === "UC_H3Megapixels";
       this.__ucResolutionPreview = "";
-      if (this.__ucVideoLengthPicker || this.__ucVideoResolutionSelector || this.__ucH3ReferenceVideo || this.__ucH3RefVideoSegments) {
+      if (this.__ucH3Megapixels) {
+        const mpWidget = this.widgets?.find((w) => w.name === "megapixels");
+        if (mpWidget) {
+          const originalCallback = mpWidget.callback;
+          mpWidget.callback = function (value) {
+            const num = Number(value);
+            const clamped = Math.min(16, Math.max(0, Number.isFinite(num) ? num : 0.5625));
+            const snapped = Number((Math.round(clamped / 0.0125) * 0.0125).toFixed(4));
+            mpWidget.value = snapped;
+            originalCallback?.call(this, snapped);
+          };
+        }
+      }
+      if (this.__ucVideoLengthPicker || this.__ucVideoResolutionSelector || this.__ucH3ReferenceVideo || this.__ucH3RefVideoSegments || this.__ucH3VideoDuration) {
         const allowZeroDuration = this.__ucH3ReferenceVideo || this.__ucH3RefVideoSegments;
         const durationWidget = this.widgets?.find((w) => w.name === "duration_seconds");
         if (durationWidget) {
@@ -290,18 +327,18 @@ app.registerExtension({
     const onExecuted = nodeType.prototype.onExecuted;
     nodeType.prototype.onExecuted = function (message) {
       onExecuted?.apply(this, arguments);
-      if (this.__ucH3ReferenceVideo) {
+      if (this.__ucH3ReferenceVideo || this.__ucH3RefVideoSegments) {
         const range = message?.h3_reference_range?.[0];
         if (range) {
           this.__ucH3SourceSeconds = range.source_seconds;
-          updatePreview(this, { start: range.start_frame, end: range.source_end_frame ?? range.start_frame + range.length - 1, length: range.length, padding: range.padded_frames ?? 0 });
+          updatePreview(this, { start: range.start_frame, end: range.source_end_frame ?? range.start_frame + range.length - 1, length: range.length, padding: range.padded_frames ?? 0, segments: range.segment_count, width: range.width, height: range.height });
         }
         return;
       }
       updatePreview(this, message?.resolution);
     };
 
-    if (["UC_MiniMaxH3RefVid", "UC_VideoResolutionAndLengthPicker"].includes(nodeData.name)) {
+    if (["UC_MiniMaxH3RefVid", "UC_H3RefVideoSegments", "UC_VideoResolutionAndLengthPicker"].includes(nodeData.name)) {
       const onConnectionsChange = nodeType.prototype.onConnectionsChange;
       nodeType.prototype.onConnectionsChange = function (type, slot) {
         const result = onConnectionsChange?.apply(this, arguments);

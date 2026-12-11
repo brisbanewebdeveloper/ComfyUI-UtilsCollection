@@ -3,16 +3,21 @@
 import folder_paths
 from comfy_api.latest import io
 
+from ..helpers.minimax_h3_timeline_helpers import MINIMAX_H3_CONTEXT_CONFIG_TYPE
 from ..helpers.patcher_helpers import (
     CUSTOM_SAGE_MODES,
+    H3_CONTEXT_FUSE_METHODS,
+    H3_CONTEXT_MAX_FRAMES,
     H3_SPATIAL_BLEND_PROFILES,
     KREA2_EDIT_BOOST_MODES,
     KREA2_EDIT_ROPE_POSITIONS,
     MOSS_IMAGE_EDIT_PRESETS,
     SLA_DENSE_BACKENDS,
     SLA_REFERENCE_PROTECTION_MODES,
+    SOL_SINK_CONDITIONING_MODES,
     MiniMaxH3RadialAttentionConfig,
     MiniMaxH3SlaAttentionConfig,
+    build_minimax_h3_context_config,
     list_minimax_h3_projections,
     patch_ideogram4_debanner,
     patch_krea2_edit_model,
@@ -22,6 +27,7 @@ from ..helpers.patcher_helpers import (
     patch_minimax_h3_context_windows,
     patch_minimax_h3_diffusion_cache_model,
     patch_minimax_h3_pdd_model,
+    patch_minimax_h3_ref_token_pruner,
     patch_minimax_h3_spatial_tiles,
     patch_moss_image_edit_model,
     patch_unified_attention_model,
@@ -29,9 +35,11 @@ from ..helpers.patcher_helpers import (
 
 MiniMaxH3RadialAttentionConfigType = io.Custom("MINIMAX_H3_RADIAL_ATTENTION_CONFIG")
 MiniMaxH3SlaAttentionConfigType = io.Custom("MINIMAX_H3_SLA_ATTENTION_CONFIG")
+MiniMaxH3ContextConfigType = io.Custom(MINIMAX_H3_CONTEXT_CONFIG_TYPE)
 
 
 class UC_MiniMaxH3RadialAttentionConfig(io.ComfyNode):
+
     @classmethod
     def define_schema(cls) -> io.Schema:
         return io.Schema(
@@ -47,7 +55,7 @@ class UC_MiniMaxH3RadialAttentionConfig(io.ComfyNode):
                 io.Float.Input("decay_factor", default=0.2, min=0.0, max=1.0, step=0.1, tooltip="How much distant video frames stay connected. Lower is faster; higher keeps more temporal detail."),
                 io.Boolean.Input("allow_compile", default=False, tooltip="May speed up later runs after a slower first run. Leave off if compilation causes problems."),
             ],
-            outputs=[MiniMaxH3RadialAttentionConfigType.Output("minimax_h3_radial_config", display_name="Radial Config", tooltip="Connect to Unified Attention Patcher when using Sparse / MiniMax H3 Radial.")],
+            outputs=[MiniMaxH3RadialAttentionConfigType.Output("minimax_h3_radial_config", display_name="radial_config", tooltip="Connect to Unified Attention Patcher when using Sparse / MiniMax H3 Radial.")],
             is_experimental=True,
         )
 
@@ -57,6 +65,7 @@ class UC_MiniMaxH3RadialAttentionConfig(io.ComfyNode):
 
 
 class UC_MiniMaxH3SlaAttentionConfig(io.ComfyNode):
+
     @classmethod
     def define_schema(cls) -> io.Schema:
         return io.Schema(
@@ -71,7 +80,7 @@ class UC_MiniMaxH3SlaAttentionConfig(io.ComfyNode):
                 io.Boolean.Input("disable_fp16_accumulation", default=True, tooltip="Disable FP16 and BF16 reduced-precision matmul accumulation for this SLA sampling run."),
                 io.Boolean.Input("stabilize_routing", default=False, tooltip="Bias near-cutoff routing toward the prior sampling step to reduce unstable motion detail."),
             ],
-            outputs=[MiniMaxH3SlaAttentionConfigType.Output("minimax_h3_sla_config", display_name="SLA Config", tooltip="Connect to Unified Attention Patcher when using Sparse / MiniMax H3 SLA.")],
+            outputs=[MiniMaxH3SlaAttentionConfigType.Output("minimax_h3_sla_config", display_name="sla_config", tooltip="Connect to Unified Attention Patcher when using Sparse / MiniMax H3 SLA.")],
         )
 
     @classmethod
@@ -80,6 +89,7 @@ class UC_MiniMaxH3SlaAttentionConfig(io.ComfyNode):
 
 
 class UC_MiniMaxH3ClipProjectionPatcher(io.ComfyNode):
+
     @classmethod
     def define_schema(cls) -> io.Schema:
         return io.Schema(
@@ -97,10 +107,12 @@ class UC_MiniMaxH3ClipProjectionPatcher(io.ComfyNode):
 
 
 class UC_UnifiedAttentionPatcher(io.ComfyNode):
+
     @classmethod
     def define_schema(cls) -> io.Schema:
         modes = [
             io.DynamicCombo.Option(key="disabled", inputs=[]),
+            io.DynamicCombo.Option(key="ComfyKitchen", inputs=[]),
             io.DynamicCombo.Option(key="FlashAttention", inputs=[io.Boolean.Input("allow_compile", default=False, tooltip="May speed up later runs after a slower first run. Leave off if compilation causes problems.")]),
             io.DynamicCombo.Option(
                 key="SageAttention",
@@ -111,6 +123,64 @@ class UC_UnifiedAttentionPatcher(io.ComfyNode):
                 ],
             ),
             io.DynamicCombo.Option(
+                key="Sparse / Spark-Attn",
+                inputs=[
+                    io.Float.Input(
+                        "keep_percent",
+                        default=20.0,
+                        min=0.5,
+                        max=95.0,
+                        step=0.5,
+                        tooltip="How much of the image or video gets full, exact detail at each step (the rest is summarized to save time). Default 20% is a balanced starting point. Raise it for sharper, closer-to-original quality; lower it for faster generation.",
+                    ),
+                    io.Float.Input(
+                        "start_percent",
+                        default=0.0,
+                        min=0.0,
+                        max=1.0,
+                        step=0.01,
+                        tooltip="When the speedup turns on during generation (0.0 = from the very first step). Raise to around 0.15-0.25 if early scene layout or motion looks off, so the first steps run at full quality.",
+                    ),
+                    io.Float.Input(
+                        "end_percent",
+                        default=1.0,
+                        min=0.0,
+                        max=1.0,
+                        step=0.01,
+                        tooltip="When the speedup turns off during generation (1.0 = stays on until the final step). Lower to around 0.80-0.90 to run the last finishing steps at full quality for cleaner fine detail.",
+                    ),
+                    io.Int.Input(
+                        "min_tokens",
+                        default=0,
+                        min=0,
+                        max=1 << 20,
+                        step=512,
+                        advanced=True,
+                        tooltip="Minimum sequence size before Spark-Attn runs. Default 0 always runs Spark-Attn without skipping. Raise to e.g. 12288 if you want short clips or small images to use dense_backend instead (roughly 4,000 tokens for a 1024x1024 image, 30,000+ for a 5s 768p video; check the console log for your run's exact token count).",
+                    ),
+                    io.String.Input(
+                        "dense_blocks",
+                        default="",
+                        advanced=True,
+                        tooltip="Optional list of model layers to keep at full quality for safety (for example '0, 1, 47-49'). Leave empty (default) to speed up every layer. Keeping the first or last layers full-quality can fix visual glitches at a small speed cost.",
+                    ),
+                    io.Combo.Input(
+                        "sink_conditioning",
+                        options=list(SOL_SINK_CONDITIONING_MODES),
+                        default="exact_kv_and_rows",
+                        advanced=True,
+                        tooltip="MiniMax H3 only (safely ignored on other models). Controls how strongly your prompt, reference media, and audio are protected at full quality. exact_kv_and_rows (default) protects everything; exact_kv protects reference inputs only; off disables protection for maximum speed.",
+                    ),
+                    io.Combo.Input(
+                        "dense_backend",
+                        options=list(SLA_DENSE_BACKENDS),
+                        default="pytorch",
+                        advanced=True,
+                        tooltip="Attention engine used on full-quality steps or when Spark-Attn cannot run. pytorch (default) uses full-precision PyTorch attention so dense fallbacks never drop into quantized INT8 attention on pi-H3. Choose auto to use ComfyUI's global attention backend, or pick a faster backend explicitly.",
+                    ),
+                ],
+            ),
+            io.DynamicCombo.Option(
                 key="Sparse / MiniMax H3 SLA",
                 inputs=[
                     io.Float.Input("sparsity", default=0.9, min=0.0, max=0.95, step=0.05, tooltip="Fraction of ordinary key blocks skipped after protected media is retained."),
@@ -118,7 +188,18 @@ class UC_UnifiedAttentionPatcher(io.ComfyNode):
                     io.Int.Input("dense_tail_steps", default=1, min=0, max=8, tooltip="Final sampler steps that keep dense attention for detail recovery."),
                     io.Combo.Input("protect_reference_media", options=list(SLA_REFERENCE_PROTECTION_MODES), default="Light", tooltip="Off keeps no visual-reference quota; Light keeps the reference SLA quota; Heavy Enforcement keeps every reference block."),
                     io.Combo.Input("dense_backend", options=list(SLA_DENSE_BACKENDS), default="comfy_kitchen", tooltip="Dense attention backend used for deliberate dense steps and SLA fallbacks."),
-                    MiniMaxH3SlaAttentionConfigType.Input("minimax_h3_sla_config", display_name="SLA Config", tooltip="Connect MiniMax H3 SLA Attention Config to override the documented defaults.", optional=True),
+                    MiniMaxH3SlaAttentionConfigType.Input("minimax_h3_sla_config", display_name="sla_config", tooltip="Connect MiniMax H3 SLA Attention Config to override the documented defaults.", optional=True),
+                ],
+            ),
+            io.DynamicCombo.Option(
+                key="Sparse / MiniMax H3 Sol",
+                inputs=[
+                    io.Float.Input("tau", default=1.3, min=0.0, max=4.0, step=0.05, tooltip="How aggressively to skip less-important areas during generation. Default 1.3 balances speed and quality. Higher runs faster with softer detail; lower stays closer to full quality."),
+                    io.Combo.Input("block_size", options=[64, 128], default=64, tooltip="Size of each attention region. 64 (default) keeps finer detail; 128 can run faster on long clips."),
+                    io.Float.Input("start_percent", default=0.0, min=0.0, max=1.0, step=0.01, tooltip="When speedup begins during generation. Default 0.0 speeds up from the first step (best for 2-step and 4-step pi-H3). Raise to around 0.2 on longer runs to protect early scene layout at full quality."),
+                    io.Float.Input("end_percent", default=1.0, min=0.0, max=1.0, step=0.01, tooltip="When speedup ends during generation. Default 1.0 keeps it active through the final step. Lower it to run the final finishing steps at full quality."),
+                    io.Combo.Input("sink_conditioning", options=list(SOL_SINK_CONDITIONING_MODES), default="exact_kv_and_rows", tooltip="How strictly to protect the prompt, reference media, and audio at full quality. exact_kv_and_rows (default) protects references and generated audio; exact_kv protects references only; off disables protection for maximum speed."),
+                    io.Combo.Input("dense_backend", options=list(SLA_DENSE_BACKENDS), default="auto", tooltip="Attention engine used on full-quality steps or when speedup does not apply. Auto (default) uses ComfyUI's normal attention."),
                 ],
             ),
             # io.DynamicCombo.Option(
@@ -132,12 +213,12 @@ class UC_UnifiedAttentionPatcher(io.ComfyNode):
             node_id="UC_UnifiedAttentionPatcher",
             display_name="Unified Attention Patcher",
             category="advanced/model/patches",
-            description="Applies a selected attention backend to a cloned model.",
+            description="Applies one selected attention backend (such as ComfyKitchen, FlashAttention, SageAttention, Spark-Attn, MiniMax H3 SLA, or MiniMax H3 Sol) to speed up generation.",
             inputs=[
-                io.Model.Input("model", tooltip=("MiniMax H3 model to accelerate. Match an FL2VA model with an FL2VA PDD file, or a Ref2VA model with a Ref2VA PDD file.")),
-                io.DynamicCombo.Input("attention_mode", options=modes, display_name="Attention Mode", tooltip="Choose an attention backend. It needs its matching installed package."),
+                io.Model.Input("model", tooltip="Model to speed up with the selected attention backend."),
+                io.DynamicCombo.Input("attention_mode", options=modes, display_name="attention_mode", tooltip="Choose how the model runs attention to speed up generation. ComfyKitchen uses ComfyUI's built-in fast attention; Sparse / Spark-Attn speeds up long video or image runs on supported CUDA or AMD ROCm GPUs without needing special model weights; other modes require their matching installed package."),
             ],
-            outputs=[io.Model.Output("model", display_name="model")],
+            outputs=[io.Model.Output("model", display_name="model", tooltip="Model patched with the selected attention backend.")],
             is_experimental=True,
         )
 
@@ -147,6 +228,7 @@ class UC_UnifiedAttentionPatcher(io.ComfyNode):
 
 
 class UC_Ideogram4DebannerPatch(io.ComfyNode):
+
     @classmethod
     def define_schema(cls) -> io.Schema:
         return io.Schema(
@@ -167,6 +249,7 @@ class UC_Ideogram4DebannerPatch(io.ComfyNode):
 
 
 class UC_Krea2NAG(io.ComfyNode):
+
     @classmethod
     def define_schema(cls) -> io.Schema:
         return io.Schema(
@@ -195,6 +278,7 @@ class UC_Krea2NAG(io.ComfyNode):
 
 
 class UC_MiniMaxH3PDDAcc(io.ComfyNode):
+
     @classmethod
     def define_schema(cls) -> io.Schema:
         return io.Schema(
@@ -228,14 +312,13 @@ class UC_MiniMaxH3PDDAcc(io.ComfyNode):
 class UC_MiniMaxH3Cache(io.ComfyNode):
     """Apply the MiniMax H3 whole-block-stack cache to a cloned model patcher.
 
-    Implementation invariant: current Core exposes per-block replacements but no
-    replacement boundary around the complete H3 block stack. The local ``_forward``
-    adaptation deliberately adds that missing boundary through
-    ``ModelPatcher.add_object_patch``. Core installs it only while the output clone
-    is patched and restores the original bound method when unpatching; this is not
-    a global class monkey-patch. Replacing it with chained per-block wrappers is not
-    equivalent unless preservation of existing replacements, prefetch behavior,
-    whole-stack residual capture, and ModelPatcher lifecycle is proven end to end.
+    Implementation invariant: Core runs the complete H3 block stack in
+    ``MiniMaxH3Model._run_blocks`` but exposes only per-block replacements. The cache
+    wraps that one method through ``ModelPatcher.add_object_patch`` and calls Core's
+    own ``_run_blocks`` inside it, so Core ``_forward`` (masks, PDD grids, final layer),
+    block replacements and prefetch stay Core's. Core installs the patch only while
+    the output clone is patched and restores the original bound method when
+    unpatching; this is not a global class monkey-patch.
     """
 
     @classmethod
@@ -284,16 +367,14 @@ class UC_MiniMaxH3DiffusionCache(io.ComfyNode):
                     "preset",
                     options=["balanced", "high_fidelity", "high_speed", "custom"],
                     default="balanced",
-                    tooltip=(
-                        "Physical diffusion profile presets.\n"
-                        "• 'balanced' (Recommended): ~1.5x speedup with negligible perceptual loss; "
-                        "caches during middle semantic formation (sigma 0.75 -> 0.15).\n"
-                        "• 'high_fidelity': Restricts caching to deep mid-steps (sigma 0.65 -> 0.25) "
-                        "with tight drift tolerance to protect subtle motion and textures.\n"
-                        "• 'high_speed': Aggressive ~2.0x speedup caching across a wider window "
-                        "(sigma 0.85 -> 0.10).\n"
-                        "• 'custom': Unlocks the specific noise thresholds below."
-                    ),
+                    tooltip=("Physical diffusion profile presets.\n"
+                             "• 'balanced' (Recommended): ~1.5x speedup with negligible perceptual loss; "
+                             "caches during middle semantic formation (sigma 0.75 -> 0.15).\n"
+                             "• 'high_fidelity': Restricts caching to deep mid-steps (sigma 0.65 -> 0.25) "
+                             "with tight drift tolerance to protect subtle motion and textures.\n"
+                             "• 'high_speed': Aggressive ~2.0x speedup caching across a wider window "
+                             "(sigma 0.85 -> 0.10).\n"
+                             "• 'custom': Unlocks the specific noise thresholds below."),
                 ),
                 io.Float.Input(
                     "composition_cutoff",
@@ -301,12 +382,10 @@ class UC_MiniMaxH3DiffusionCache(io.ComfyNode):
                     min=0.0,
                     max=1.0,
                     step=0.01,
-                    tooltip=(
-                        "Normalized noise level (0.0 = clean, 1.0 = pure noise) below which cache reuse may begin. "
-                        "During early high-noise steps (> cutoff), the model establishes global composition, "
-                        "character anatomy, and camera motion; keeping this at or below 0.80 prevents double "
-                        "heads, anatomical warping, and motion jitter. Active in 'custom' preset."
-                    ),
+                    tooltip=("Normalized noise level (0.0 = clean, 1.0 = pure noise) below which cache reuse may begin. "
+                             "During early high-noise steps (> cutoff), the model establishes global composition, "
+                             "character anatomy, and camera motion; keeping this at or below 0.80 prevents double "
+                             "heads, anatomical warping, and motion jitter. Active in 'custom' preset."),
                 ),
                 io.Float.Input(
                     "detail_protection",
@@ -314,12 +393,10 @@ class UC_MiniMaxH3DiffusionCache(io.ComfyNode):
                     min=0.0,
                     max=1.0,
                     step=0.01,
-                    tooltip=(
-                        "Normalized noise level (0.0 = clean, 1.0 = pure noise) below which cache reuse stops. "
-                        "During late low-noise steps (< protection), the model renders micro-textures, fine hair, "
-                        "skin pores, and sharp audio transients; setting this above 0.10 prevents smearing and blurriness. "
-                        "Setting to 0.0 caches until the very last step. Active in 'custom' preset."
-                    ),
+                    tooltip=("Normalized noise level (0.0 = clean, 1.0 = pure noise) below which cache reuse stops. "
+                             "During late low-noise steps (< protection), the model renders micro-textures, fine hair, "
+                             "skin pores, and sharp audio transients; setting this above 0.10 prevents smearing and blurriness. "
+                             "Setting to 0.0 caches until the very last step. Active in 'custom' preset."),
                 ),
                 io.Float.Input(
                     "drift_tolerance",
@@ -327,12 +404,10 @@ class UC_MiniMaxH3DiffusionCache(io.ComfyNode):
                     min=0.1,
                     max=5.0,
                     step=0.1,
-                    tooltip=(
-                        "Sensitivity multiplier for feature drift (1.0 = standard calibrated tolerance). "
-                        "Lower values (< 1.0) enforce strict feature matching, forcing fresh transformer runs "
-                        "whenever fast motion or sudden visual changes occur. Higher values (> 1.0) permit more "
-                        "skips in static or slow-motion scenes. Scales preset thresholds as well."
-                    ),
+                    tooltip=("Sensitivity multiplier for feature drift (1.0 = standard calibrated tolerance). "
+                             "Lower values (< 1.0) enforce strict feature matching, forcing fresh transformer runs "
+                             "whenever fast motion or sudden visual changes occur. Higher values (> 1.0) permit more "
+                             "skips in static or slow-motion scenes. Scales preset thresholds as well."),
                 ),
                 io.Float.Input(
                     "max_noise_span",
@@ -340,12 +415,10 @@ class UC_MiniMaxH3DiffusionCache(io.ComfyNode):
                     min=0.01,
                     max=0.60,
                     step=0.01,
-                    tooltip=(
-                        "Maximum cumulative noise distance (delta-sigma fraction) the cache may skip consecutively "
-                        "before forcing a full model refresh. Automatically adapts across step counts: on a 15-step "
-                        "run it limits skips to 1-2 steps, while on a 50-step run it safely allows skipping 7-8 micro-steps. "
-                        "Active in 'custom' preset."
-                    ),
+                    tooltip=("Maximum cumulative noise distance (delta-sigma fraction) the cache may skip consecutively "
+                             "before forcing a full model refresh. Automatically adapts across step counts: on a 15-step "
+                             "run it limits skips to 1-2 steps, while on a 50-step run it safely allows skipping 7-8 micro-steps. "
+                             "Active in 'custom' preset."),
                 ),
                 io.Combo.Input(
                     "device",
@@ -364,6 +437,7 @@ class UC_MiniMaxH3DiffusionCache(io.ComfyNode):
 
 
 class UC_MOSSImageEditPatcher(io.ComfyNode):
+
     @classmethod
     def define_schema(cls) -> io.Schema:
         return io.Schema(
@@ -377,13 +451,11 @@ class UC_MOSSImageEditPatcher(io.ComfyNode):
                     "preset",
                     options=list(MOSS_IMAGE_EDIT_PRESETS.keys()),
                     default="balanced_edit",
-                    tooltip=(
-                        "Editing profile. 'balanced_edit' combines prompt-driven edits with reference layout and appearance preservation; "
-                        "'preserve_structure' locks pose, framing, and composition tightly to the reference image; "
-                        "'subject_reference' transfers a reference character or object into a new pose or scene using the reference index axis; "
-                        "'style_reference' transfers color palette and brushwork into a new composition; "
-                        "and 'inpaint_only' edits inside a connected mask while keeping unmasked areas locked to the reference."
-                    ),
+                    tooltip=("Editing profile. 'balanced_edit' combines prompt-driven edits with reference layout and appearance preservation; "
+                             "'preserve_structure' locks pose, framing, and composition tightly to the reference image; "
+                             "'subject_reference' transfers a reference character or object into a new pose or scene using the reference index axis; "
+                             "'style_reference' transfers color palette and brushwork into a new composition; "
+                             "and 'inpaint_only' edits inside a connected mask while keeping unmasked areas locked to the reference."),
                 ),
                 io.Float.Input(
                     "strength",
@@ -399,19 +471,15 @@ class UC_MOSSImageEditPatcher(io.ComfyNode):
                     min=0.0,
                     max=1.0,
                     step=0.05,
-                    tooltip=(
-                        "How strongly the reference image's spatial layout, pose, and unedited background are preserved during the early composition steps. "
-                        "The default 0.50 keeps the overall composition while allowing object or clothing edits; raise toward 1.0 to lock layout tightly, "
-                        "or set to 0.0 when placing a reference subject into a completely new pose or scene."
-                    ),
+                    tooltip=("How strongly the reference image's spatial layout, pose, and unedited background are preserved during the early composition steps. "
+                             "The default 0.50 keeps the overall composition while allowing object or clothing edits; raise toward 1.0 to lock layout tightly, "
+                             "or set to 0.0 when placing a reference subject into a completely new pose or scene."),
                 ),
                 io.Boolean.Input("uncond_skip_layer_22", default=True, tooltip=("Bypasses transformer block 22 on the negative prompt pass, matching OpenMOSS's recommended two-pass guidance setting for sharper structure without adding a third sampling pass. Turn off to run all blocks on the negative pass.")),
                 io.Latent.Input(
                     "reference_latent",
                     optional=True,
-                    tooltip=(
-                        "Optional VAE-encoded reference or source image latent (encoded with the Flux 2 VAE). You can also attach reference images to conditioning with ReferenceLatent or Advanced Visual Conditioning Encode, or pass the encoded image directly into your sampler's latent_image input at denoise 1.0."
-                    ),
+                    tooltip=("Optional VAE-encoded reference or source image latent (encoded with the Flux 2 VAE). You can also attach reference images to conditioning with ReferenceLatent or Advanced Visual Conditioning Encode, or pass the encoded image directly into your sampler's latent_image input at denoise 1.0."),
                 ),
                 io.Mask.Input("mask", optional=True, tooltip=("Optional edit mask where white (1.0) marks regions to edit according to the prompt and black (0.0) preserves the reference image. Leave disconnected to edit across the full image.")),
             ],
@@ -425,6 +493,7 @@ class UC_MOSSImageEditPatcher(io.ComfyNode):
 
 
 class UC_Krea2EditPatcher(io.ComfyNode):
+
     @classmethod
     def define_schema(cls) -> io.Schema:
         return io.Schema(
@@ -447,9 +516,7 @@ class UC_Krea2EditPatcher(io.ComfyNode):
                     default="Fast / Key Scaling (FlashAttention)",
                     tooltip="Attention boosting method. 'Fast / Key Scaling' scales keys directly without an attention mask, keeping FlashAttention and SageAttention active with zero memory overhead. 'Exact / Logit Bias' reproduces training logit bias with session-cached masks.",
                 ),
-                io.Combo.Input(
-                    "ref_position", options=list(KREA2_EDIT_ROPE_POSITIONS), default="aligned (trained)", tooltip="RoPE position space placement for the primary reference. 'aligned' pins onto the output layout; 'beside' shifts right of the canvas for flexible restaging; 'bag of features' collapses spatial coordinates."
-                ),
+                io.Combo.Input("ref_position", options=list(KREA2_EDIT_ROPE_POSITIONS), default="aligned (trained)", tooltip="RoPE position space placement for the primary reference. 'aligned' pins onto the output layout; 'beside' shifts right of the canvas for flexible restaging; 'bag of features' collapses spatial coordinates."),
                 io.Combo.Input("ref_position_a", options=list(KREA2_EDIT_ROPE_POSITIONS), default="aligned (trained)", tooltip="RoPE position space placement for the scene reference in two-image workflows."),
                 io.Combo.Input("fit_mode", options=["fit", "crop"], default="fit", tooltip="How source images fit output aspect ratio in pixel space before sampling."),
                 io.Int.Input("target_width", default=1024, min=64, max=4096, step=16, tooltip="Target generation width in pixels (used for pre-sampling image fitting)."),
@@ -480,64 +547,124 @@ class UC_Krea2EditPatcher(io.ComfyNode):
         cache_text_fusion: bool = True,
         **kwargs,
     ) -> io.NodeOutput:
-        return io.NodeOutput(
-            patch_krea2_edit_model(
-                model=model,
-                reference_latent=reference_latent,
-                reference_latent_b=reference_latent_b,
-                source_image=source_image,
-                source_image_b=source_image_b,
-                vae=vae,
-                ref_boost=ref_boost,
-                ref_boost_a=ref_boost_a,
-                boost_mode=boost_mode,
-                ref_position=ref_position,
-                ref_position_a=ref_position_a,
-                fit_mode=fit_mode,
-                target_width=target_width,
-                target_height=target_height,
-                cache_text_fusion=cache_text_fusion,
-                **kwargs,
-            )
-        )
+        return io.NodeOutput(patch_krea2_edit_model(
+            model=model,
+            reference_latent=reference_latent,
+            reference_latent_b=reference_latent_b,
+            source_image=source_image,
+            source_image_b=source_image_b,
+            vae=vae,
+            ref_boost=ref_boost,
+            ref_boost_a=ref_boost_a,
+            boost_mode=boost_mode,
+            ref_position=ref_position,
+            ref_position_a=ref_position_a,
+            fit_mode=fit_mode,
+            target_width=target_width,
+            target_height=target_height,
+            cache_text_fusion=cache_text_fusion,
+            **kwargs,
+        ))
 
 
 class UC_MiniMaxH3ContextPatcher(io.ComfyNode):
+
     @classmethod
     def define_schema(cls) -> io.Schema:
         return io.Schema(
             node_id="UC_MiniMaxH3ContextPatcher",
             display_name="MiniMax H3 Context Patcher",
             category="advanced/model/patches",
-            description=("Patches a MiniMax H3 model with sliding temporal context windows. Enables generating longer continuous video latents (10s, 15s+) without out-of-memory errors."),
+            description="Sets sliding temporal context windows for a MiniMax H3 model on its 17-frame chunk grid, with optional sequential carry-over warmup and per-window reference video slicing.",
             search_aliases=["minimax context", "h3 context windows", "context patcher", "sliding window", "long video patcher"],
             inputs=[
-                io.Model.Input("model", tooltip="MiniMax H3 model to patch with sliding context windows."),
-                io.Combo.Input(
-                    "window_size",
-                    options=["124 frames (~5.2s - Standard)", "73 frames (~3.0s - Low VRAM)", "141 frames (~5.9s - High VRAM)", "158 frames (~6.6s - Extra High VRAM)", "Disabled (Full Latent)"],
-                    default="124 frames (~5.2s - Standard)",
-                    tooltip=("Maximum temporal window evaluated in a single DiT pass. 124 frames fits standard GPU memory. Total video length is controlled by your latent or encoder node, not this setting."),
+                io.Model.Input("model", tooltip="MiniMax H3 model to configure with sliding temporal context windows."),
+                io.Int.Input(
+                    "context_length",
+                    default=124,
+                    min=22,
+                    max=H3_CONTEXT_MAX_FRAMES,
+                    step=17,
+                    tooltip="Number of real video frames evaluated per sliding window (17n + 5 grid; intermediate values snap up automatically). Default 124 (~5.2s) fits typical GPU memory; raise for longer temporal coherence on higher-VRAM GPUs or lower to reduce memory use.",
+                ),
+                io.Int.Input(
+                    "context_overlap",
+                    default=5,
+                    min=5,
+                    max=H3_CONTEXT_MAX_FRAMES,
+                    step=17,
+                    tooltip="Number of real video frames shared between adjacent windows (17n + 5 grid; capped below context_length). Default 5 is ideal for precisely timed prompts and video references with minimal quality loss; raise to 22 for looser prompts without tight timing control.",
                 ),
                 io.Combo.Input(
-                    "overlap",
-                    options=["39 frames (~1.6s - Standard)", "22 frames (~0.9s - Fast)", "56 frames (~2.3s - Deep Blend)", "5 frames (~0.2s - Minimal)"],
-                    default="39 frames (~1.6s - Standard)",
-                    tooltip=("Overlap between adjacent sliding windows. 39 frames provides smooth seamless blending on the H3 grid; 22 is faster; 56 gives maximum seam smoothing."),
+                    "fuse_method",
+                    options=list(H3_CONTEXT_FUSE_METHODS),
+                    default="pyramid",
+                    advanced=True,
+                    tooltip="How overlapping window predictions are blended. Pyramid (default) tapers window edges smoothly; relative weights by distance from boundaries; overlap-linear ramps only the overlap zone; flat averages evenly.",
                 ),
-                io.Combo.Input("blend_profile", options=["pyramid", "flat"], default="pyramid", optional=True, advanced=True, tooltip=("Window weighting profile. Pyramid linearly fades window boundaries to zero for smooth, artifact-free transitions.")),
-                io.Boolean.Input("freenoise", default=True, optional=True, advanced=True, tooltip="Applies FreeNoise noise shuffling across sliding windows to prevent repetitive patterns."),
+                io.Int.Input(
+                    "sequential_steps",
+                    default=0,
+                    min=0,
+                    max=10000,
+                    optional=True,
+                    tooltip="Early denoising steps run window-by-window in sequence before switching to joint overlapping windows. Each window continues from the previous window's carried tail for stronger long-shot continuity and replaces FreeNoise when above 0. Default 0 samples every step jointly.",
+                ),
+                io.Int.Input(
+                    "carry_frames",
+                    default=5,
+                    min=5,
+                    max=H3_CONTEXT_MAX_FRAMES,
+                    step=17,
+                    optional=True,
+                    advanced=True,
+                    tooltip="Real frames at the end of the previous window held fixed during sequential steps (17n + 5 grid; values at or above context_overlap hold the full overlap). Default 5 (~0.2s) anchors the boundary while letting the rest of the overlap adapt.",
+                ),
+                io.Boolean.Input("freenoise", default=True, optional=True, advanced=True, tooltip="Shuffles initial noise across sliding windows so longer clips avoid repeating motion patterns. Leave enabled (default) for joint sampling; ignored automatically when sequential_steps is above 0."),
+                io.Boolean.Input("split_conds_to_windows", default=False, optional=True, advanced=True, tooltip="Routes combined regional conditionings (from ConditioningCombine) to matching windows in sequence. Leave disabled (default) to apply the same prompt across every window."),
+                io.Boolean.Input("slice_ref_video", default=True, optional=True, advanced=True, tooltip="Slices full-length reference videos (matching the target clip duration) and their audio per window instead of passing the entire reference clip into every window. Leave enabled (default) for video-to-video and upscaling; disable to keep full reference clips in every window."),
+                io.Boolean.Input("enabled", default=True, optional=True, advanced=True, tooltip="Enables sliding context window patching. Turn off to pass the model through untouched and evaluate the full clip in one pass."),
             ],
-            outputs=[io.Model.Output("model", display_name="model", tooltip="Patched MiniMax H3 model ready to connect to Guider or Sampler.")],
+            outputs=[
+                io.Model.Output("model", display_name="model", tooltip="MiniMax H3 model configured for sliding context window sampling, ready to connect to downstream patchers, guiders, or samplers."),
+                MiniMaxH3ContextConfigType.Output(
+                    "context_config",
+                    display_name="context_config",
+                    tooltip="Connect directly to the MiniMax H3 encoder's context_config input so one full-length latent (longer than context_length) gets per-window prompts automatically. Do not chain through Timeline Window Splitter's window_lengths when using Context Patcher.",
+                ),
+            ],
         )
 
     @classmethod
-    def execute(cls, model, window_size="124 frames (~5.2s - Standard)", overlap="39 frames (~1.6s - Standard)", blend_profile="pyramid", freenoise=True) -> io.NodeOutput:
-        patched = patch_minimax_h3_context_windows(model=model, window_size=window_size, overlap=overlap, blend_profile=blend_profile, freenoise=freenoise)
-        return io.NodeOutput(patched)
+    def execute(cls, model, context_length=124, context_overlap=5, fuse_method="pyramid", sequential_steps=0, carry_frames=5, freenoise=True, split_conds_to_windows=False, slice_ref_video=True, enabled=True) -> io.NodeOutput:
+        patched = patch_minimax_h3_context_windows(
+            model=model,
+            context_length=context_length,
+            context_overlap=context_overlap,
+            fuse_method=fuse_method,
+            freenoise=freenoise,
+            split_conds_to_windows=split_conds_to_windows,
+            sequential_steps=sequential_steps,
+            carry_frames=carry_frames,
+            slice_ref_video=slice_ref_video,
+            enabled=enabled,
+        )
+        context_config = build_minimax_h3_context_config(
+            context_length=context_length,
+            context_overlap=context_overlap,
+            fuse_method=fuse_method,
+            freenoise=freenoise,
+            split_conds_to_windows=split_conds_to_windows,
+            sequential_steps=sequential_steps,
+            carry_frames=carry_frames,
+            slice_ref_video=slice_ref_video,
+            enabled=enabled,
+        )
+        return io.NodeOutput(patched, context_config)
 
 
 class UC_MiniMaxH3SpatialTilePatcher(io.ComfyNode):
+
     @classmethod
     def define_schema(cls) -> io.Schema:
         return io.Schema(
@@ -560,4 +687,29 @@ class UC_MiniMaxH3SpatialTilePatcher(io.ComfyNode):
     @classmethod
     def execute(cls, model, tile_width: int = 768, tile_height: int = 768, overlap_ratio: float = 0.25, min_tile_size: int = 256, blend_profile: str = "cosine") -> io.NodeOutput:
         patched = patch_minimax_h3_spatial_tiles(model=model, tile_width=tile_width, tile_height=tile_height, overlap_ratio=overlap_ratio, min_tile_size=min_tile_size, blend_profile=blend_profile)
+        return io.NodeOutput(patched)
+
+
+class UC_MiniMaxH3RefTokenPruner(io.ComfyNode):
+
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="UC_MiniMaxH3RefTokenPruner",
+            display_name="MiniMax H3 Reference Token Pruner",
+            category="advanced/model/patches",
+            description="Makes MiniMax H3 skip still, unchanged, or plain areas of a reference video during generation for faster speed and lower GPU memory. Use with ref_token_pruning on H3 Video Configurator.",
+            search_aliases=["minimax ref prune", "h3 token pruning", "ref2va prune", "reference compression"],
+            inputs=[
+                io.Model.Input("model", tooltip="Your MiniMax H3 model. Connect this in your model chain alongside LoRA loaders, Context Patcher, Unified Attention Patcher, or MiniMax H3 Cache."),
+                io.Boolean.Input("enabled", default=True, optional=True, advanced=True, tooltip="On (default): skip unused parts of the reference video for faster speed and lower GPU memory. Off: bypass this node with no change."),
+            ],
+            outputs=[
+                io.Model.Output("model", display_name="model", tooltip="MiniMax H3 model ready to skip unused reference video parts. Connect to your sampler or next model node."),
+            ],
+        )
+
+    @classmethod
+    def execute(cls, model, enabled: bool = True) -> io.NodeOutput:
+        patched = patch_minimax_h3_ref_token_pruner(model=model, enabled=enabled)
         return io.NodeOutput(patched)
