@@ -31,8 +31,6 @@ Native inference uses ComfyUI model management and attention, UEL safetensors lo
 - `UC_AdvancedVisualConditioningEncode`
 - `UC_AdvancedMiniMaxH3ImageToVideo`
 - `UC_AdvancedMiniMaxH3RefMediaImageToVideo`
-- `UC_AdvMiniMaxH3RefMediaImageToVideoTemporalFusion`
-- `UC_AdvMiniMaxH3ImageToVideoTemporalFusion`
 - `UC_MiniMaxH3ReferenceMedia`
 - `UC_VisualFusionImages`
 - `UC_MiniMaxH3ClipContinuationEncoder`
@@ -63,16 +61,14 @@ Native inference uses ComfyUI model management and attention, UEL safetensors lo
 - `UC_TextConsensusBlendConfig`
 - `UC_VisualFusionConfig`
 - `UC_ConditioningConsensusBlend`
-- `UC_Krea2LayerProbe`
-- `UC_Krea2LayerAblator`
 - `UC_MiniMaxH3ClipProjectionPatcher`
 - `UC_EncoderNodesGuide`
 
 #### MiniMax H3 experiments
 
-All four H3 image-to-video encoders preserve joint Qwen encoding regardless of enable_caching. Enabled modes cache complete joint encoded results; changing their prompt or media invalidates those results. Image/video modes select matching VAE outputs; all also includes audio VAE outputs. Raw vision, DeepStack, and pre-Qwen tokens are never saved. Guide retains its established independent encoding and caches in images_only and all. Entries use UnifiedEfficientLoader under ComfyUI temporary storage.
+All MiniMax H3 image-to-video encoders preserve joint Qwen encoding regardless of enable_caching. Enabled modes cache complete joint encoded results; changing their prompt or media invalidates those results. Image/video modes select matching VAE outputs; all also includes audio VAE outputs. Raw vision, DeepStack, and pre-Qwen tokens are never saved. Guide retains its established independent encoding and caches in images_only and all. Entries use UnifiedEfficientLoader under ComfyUI temporary storage.
 
-The temporal encoders fuse offset video samples into the ordinary video token budget. Set temporal density and consensus/spatial method on `UC_MiniMaxH3MediaConfig`; density 1 preserves ordinary sampling. Consensus uses `UC_TextConsensusBlendConfig`, spatial fusion uses `UC_VisualFusionConfig`.
+`UC_MiniMaxH3MediaConfig` ("H3 Video Configurator") optionally fuses offset video frame samples within the normal video token budget across all MiniMax H3 encoders when `temporal_fusion_mode` is set to `conds_fusion` or `token_fusion` with `temporal_density` above 1 (`off` or density 1 keeps normal single-pass sampling). `consensus` uses optional `text_blend_config` from `UC_TextConsensusBlendConfig`; `spatial` uses optional `visual_fusion_config` from `UC_VisualFusionConfig`.
 
 `UC_MiniMaxH3VLMGuide` inserts an independently encoded timestamp/image block before the prompt in compatible H3 conditioning. `UC_MiniMaxH3VLMFrameGuide` is its frame-indexed child node using zero-based indexing (0 is first frame, 1 is second frame, -1 is last frame) at 24 fps, accepting an optional AV latent to resolve negative frame indices when conditioning lacks frame-count metadata. Chained guides retain insertion order. This experiment does not re-encode the original prompt jointly with the guide.
 
@@ -410,7 +406,7 @@ The left sidebar stays visible and shows the selected foreground's context actio
 Skip still, unchanged, or plain areas of Full Video references during MiniMax H3 generation to run faster and use less GPU memory while keeping moving subjects and detail.
 
 1. Download the converted reference-pruning LoRA from [silveroxides/MiniMax-H3_tests (codecopsd)](https://huggingface.co/silveroxides/MiniMax-H3_tests/tree/main/codecopsd) and place it in `ComfyUI/models/loras` (or your configured external `loras` folder).
-2. Load it as a LoRA on your MiniMax H3 model using `UC_LoraLoaderModelOnly` or `UC_LoraStackLoaderModelOnly` (both automatically detect and apply it strictly to reference rows).
+2. Load it as a LoRA on your MiniMax H3 model using `UC_LoraLoaderModelOnly` or `UC_LoraStackLoaderModelOnly` (both automatically detect MiniMax H3 reference-row LoRAs as well as step-interval output-head LoRAs).
 3. Add `UC_MiniMaxH3RefTokenPruner` to the model chain. For Full Video references, turn on `ref_token_pruning` (`adaptive`, `fixed_rate`, or `threshold`) on `UC_MiniMaxH3MediaConfig`. For reference images, use the optional advanced `ref_image_pruning` setting (`off`, `prune_latent`, `prune_vlm`, or `prune_both`) directly on `UC_AdvancedMiniMaxH3ImageToVideo` or `UC_AdvancedMiniMaxH3RefMediaImageToVideo`.
 
 ### MiniMax H3 PDD Acc models
@@ -423,6 +419,10 @@ Download the PDD Acc file matching the MiniMax H3 diffusion model:
 Place the downloaded `.safetensors` file in `ComfyUI/models/loras`, or in the
 configured external directory used by ComfyUI's `loras` model category. Restart
 ComfyUI or refresh model files, then select it in `UC_MiniMaxH3PDDAcc`.
+
+### MiniMax H3 4-step AnyFlow 2.0 LoRAs
+
+Download the converted ComfyUI `.safetensors` files from [silveroxides/MiniMax-H3_tests (anyflow)](https://huggingface.co/silveroxides/MiniMax-H3_tests/tree/main/anyflow) and place them in `ComfyUI/models/loras` (or your configured external `loras` folder). Load the T2VA LoRA onto FL2VA or the Ref2VA LoRA onto Ref2VA at strength `1.0` with `UC_LoraLoaderModelOnly` or `UC_LoraStackLoaderModelOnly`. Sample 4 steps with `euler` at CFG `1.0` (using `BasicGuider`), standard `12.0` video and `3.0` audio shifts, and `UC_PiFlowScheduler` set to `pi-H3 v1.5 (4-step)` for T2VA or `custom` (`steps=4`, `min_raw_t=0.0`, `max_raw_t=1.0`, `final_step_size_scale=0.6`) for Ref2VA.
 
 ### MiniMax H3 latent upscaler and spatial tile patcher
 
@@ -468,11 +468,13 @@ backend. Connect its `model` output in place of the original model. The
 requiring special LoRAs or weights. Keep `keep_percent` around `20.0` as a
 balanced default (higher = closer to full quality, lower = faster). Raise
 `start_percent` or lower `end_percent` to keep early composition or final
-finishing steps at full quality (connect the optional `sigmas` input when using
-manual sigmas, distilled low-step schedules, or partial denoise so those
-percentages align with your exact steps). If your installed `comfy-kitchen` wheel does
-not include Spark-Attn yet, the node stops with a clear update message instead
-of failing with an internal error.
+finishing steps at full quality; active step ranges are resolved automatically
+from the sampler's active sigma schedule at runtime. On MiniMax H3 reference-video
+or multi-reference runs, switch `sink_conditioning` from `exact_kv_and_rows` to
+`text_and_audio` to keep prompt and audio at full quality while letting large
+reference visuals benefit from sparse speedup. If your installed
+`comfy-kitchen` wheel does not include Spark-Attn yet, the node stops with a
+clear update message instead of failing with an internal error.
 
 SLA uses its selected `dense_backend` for deliberate dense steps and sparse
 fallbacks. `auto` retains the incoming ComfyUI-selected attention callable. No
@@ -483,7 +485,8 @@ precision via Triton without INT8 quality loss. Keep `start_percent=0.0` and
 `end_percent=1.0` for 2-step or 4-step pi-H3 adapters, or raise `start_percent`
 on longer runs to keep early scene layout at full quality.
 `sink_conditioning="exact_kv_and_rows"` keeps prompt, reference media, and
-generated audio at full quality.
+generated audio at full quality, while `text_and_audio` protects prompt and
+audio only so large reference videos run faster.
 
 #### SageAttention MiniMax H3 memory option
 
@@ -614,7 +617,7 @@ scheduler selectors. The Power Shift scheduler was inspired by
 values without changing its shape or number of steps.
 
 `UC_PiFlowScheduler` builds a shifted few-step schedule with an independently
-scaled final step using the connected model's flow shift. Pick a `Preset`
+scaled final step using the connected model's flow shift. Pick a `preset`
 (`pi-H3 v1.5 (4-step)`, `pi-H3 v1.5 (2-step)`, `pi-H3 v1 (4-step)`, or
 `pi-H3 v1 (2-step)`) to apply the matching schedule with a single dropdown, or
 select `custom` to expose manual `steps`, `min_raw_t`, `max_raw_t`, and
@@ -628,6 +631,14 @@ scheduler when setting image-to-image noise levels. Connect
 sigma removal. Radiance Shift performs its required compensated removal
 internally. Sigmoid Offset retains its model-specific `start_sigma`
 adjustment.
+
+### Unified Noise
+
+`UC_UnifiedNoise` generates starting noise for `SamplerCustomAdvanced` across
+image, video, and joint audio-video models (`NestedTensor` latents such as
+MiniMax H3 and LTX-2), supporting standard Gaussian, fractal, pyramid, Perlin,
+wavelet, Brownian, Laplacian, and Student-t noise patterns along with optional
+temporal frame coherence for video latents.
 
 ### Logic and math
 

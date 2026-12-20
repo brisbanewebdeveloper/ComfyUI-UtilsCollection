@@ -1,6 +1,5 @@
 import json
 import logging
-import os
 import random
 import sys
 from collections.abc import Mapping
@@ -12,7 +11,7 @@ from comfy_api.latest import InputImpl, Types, io
 from comfy_execution.graph import ExecutionBlocker
 from comfy_extras.nodes_logic import SoftSwitchNode, SwitchNode
 
-from ..helpers.helper_functions import to_video_prompt
+from ..helpers.helper_functions import resolve_contained_path, to_video_prompt
 from ..helpers.image_helpers import VIDEO_FRAME_TIMESTAMP_FORMATS, cached_h3_reference_components, prepare_h3_reference_components, resolve_h3_reference_window, video_source_hash
 from ..helpers.minimax_h3_response_schema_helpers import MINIMAX_H3_TAG_VALIDATION_POLICIES, compile_h3_json_to_prompt_state
 from ..helpers.model_helpers import (
@@ -483,7 +482,7 @@ class UC_ListToAudioBatch(io.ComfyNode):
             is_input_list=True,
             description="Combines a list of audio clips into a single batch for nodes that process audio in batches.",
             inputs=[io.Audio.Input("audio", tooltip="List of audio clips to stack into a batch.")],
-            outputs=[io.Audio.Output(display_name="audio", tooltip="Batched audio clips padded to the same length.")],
+            outputs=[io.Audio.Output(display_name="audio", tooltip="Batched audio clips padded to a shared tensor length while recording each clip's original duration for MiniMax H3 multi-audio encoding.")],
         )
 
     @classmethod
@@ -674,7 +673,7 @@ class UC_GetJsonValue(io.ComfyNode):
             display_name="Get JSON Value",
             category="utils/primitive",
             inputs=[
-                io.String.Input("json_path", default="./input/values.json", multiline=False, tooltip="Path to a JSON file containing a top-level object of named values."),
+                io.String.Input("json_path", default="./input/values.json", multiline=False, tooltip="Path to a JSON file inside ComfyUI's input, output, or temp directory containing a top-level object of named values."),
                 io.Combo.Input("selection_mode", options=["key", "random", "index"], default="key", tooltip="Select a value by its key, a deterministic random choice, or its insertion-order index."),
                 io.String.Input("key", default="", multiline=False, tooltip="Top-level JSON key to use when selection mode is key."),
                 io.Int.Input("index", default=0, min=0, max=sys.maxsize, tooltip="Zero-based insertion-order index to use when selection mode is index."),
@@ -685,7 +684,7 @@ class UC_GetJsonValue(io.ComfyNode):
 
     @classmethod
     def execute(cls, json_path: str, selection_mode: str, key: str, index: int, seed: int) -> io.NodeOutput:
-        absolute_path = os.path.abspath(json_path)
+        absolute_path = resolve_contained_path(json_path, label="json_path")
         try:
             with open(absolute_path, "r", encoding="utf-8") as file:
                 values = json.load(file)
@@ -1302,161 +1301,6 @@ class UC_AdjustBoundingBox(io.ComfyNode):
         return io.NodeOutput(bounding_box)
 
 
-class UC_Krea2LayerProbe(io.ComfyNode):
-    """
-    Krea 2 Text Encoder Activation Probing Node.
-
-    This node unpacks the flattened 12-layer text conditioning tensor of shape (B, seq, 30720)
-    back into its original 12 tapped components of shape (B, 12, seq, 2560) representing the
-    last 12 layers of Qwen3-VL-4B.
-
-    It calculates layer-wise activation statistics (Mean, Standard Deviation, Max, Min, L2 Norm)
-    and saves them in a JSONL file to compare safe and refused prompt dynamics. It can also save
-    sequence-averaged raw activation tensors to build offline datasets for pinpoint weight-level
-    ablation.
-    """
-
-    @classmethod
-    def define_schema(cls) -> io.Schema:
-        return io.Schema(
-            node_id="UC_Krea2LayerProbe",
-            display_name="Krea 2 Layer Probe",
-            category="advanced/conditioning",
-            inputs=[
-                io.Conditioning.Input("conditioning"),
-                io.String.Input("prompt_label", default="safe_prompt", tooltip="A unique name/tag to log this prompt in the stats. Tag safe prompts with 'safe_...' and refused prompts with 'refused_...' to perform differential analysis."),
-                io.String.Input("log_dir", default="krea2_stats", tooltip="The directory where JSONL statistical logs and optional raw tensor files (.pt) will be written."),
-                io.Boolean.Input("save_activations", default=False, tooltip="If True, saves raw 12-layer sequence-averaged activation tensors as .pt files in the log directory for difference-vector computations."),
-            ],
-            outputs=[io.Conditioning.Output(display_name="conditioning"), io.String.Output(display_name="statistics_summary")],
-        )
-
-    @classmethod
-    def execute(cls, conditioning, prompt_label: str = "safe_prompt", log_dir: str = "krea2_stats", save_activations: bool = False) -> io.NodeOutput:
-        # Conditioning is a list of tuples: [(tensor, {"pooled_output": pooled})]
-        cond_tensor = conditioning[0][0]  # Shape: (B, seq, 30720)
-
-        B, seq, total_dim = cond_tensor.shape
-        num_layers = 12
-        hidden_size = 2560
-
-        if total_dim != num_layers * hidden_size:
-            raise ValueError(f"Expected conditioning dimension {num_layers * hidden_size}, got {total_dim}")
-
-        # Unpack layers: (B, seq, 12, 2560) -> (B, 12, seq, 2560)
-        unpacked = cond_tensor.view(B, seq, num_layers, hidden_size).permute(0, 2, 1, 3)
-
-        # Calculate Layer-wise Stats
-        stats = {}
-        os.makedirs(log_dir, exist_ok=True)
-
-        for i in range(num_layers):
-            layer_act = unpacked[:, i, :, :]  # (B, seq, 2560)
-
-            mean_val = torch.mean(layer_act).item()
-            std_val = torch.std(layer_act).item()
-            max_val = torch.max(layer_act).item()
-            min_val = torch.min(layer_act).item()
-            l2_norm = torch.norm(layer_act, p=2, dim=-1).mean().item()
-
-            stats[f"layer_{i}"] = {"mean": mean_val, "std": std_val, "max": max_val, "min": min_val, "l2_norm": l2_norm}
-
-        # Write summary to log
-        log_file = os.path.join(log_dir, "probe_log.jsonl")
-        log_entry = {"prompt_label": prompt_label, "seq_len": seq, "stats": stats}
-
-        with open(log_file, "a") as f:
-            f.write(json.dumps(log_entry) + "\n")
-
-        # Optionally save raw tensor activations to calculate average directions later
-        if save_activations:
-            avg_activation = torch.mean(unpacked, dim=2)  # Shape: (B, 12, 2560)
-            save_path = os.path.join(log_dir, f"act_{prompt_label}.pt")
-            torch.save(avg_activation.cpu(), save_path)
-
-        summary_str = f"Probed {seq} tokens across {num_layers} layers.\n"
-        summary_str += f"Layer 7 (Max weight projection) L2: {stats['layer_7']['l2_norm']:.4f}, Max: {stats['layer_7']['max']:.4f}"
-
-        return io.NodeOutput(conditioning, summary_str)
-
-
-class UC_Krea2LayerAblator(io.ComfyNode):
-    """
-    Krea 2 Text Encoder Activation Pinpoint Ablator.
-
-    This node loads pre-computed difference vectors representing the shift in activation spaces
-    during safety refusals, and performs a clean orthogonal projection to subtract the refusal
-    direction component.
-
-    Warning: As direct activation manipulation (swapping/clamping/orthogonal subtraction) can
-    have subtle side-effects on photographic style, this node is primarily an analytical testbed.
-    Using the analytical probing results to surgically ablate weights on the diff LoRA is
-    the recommended production approach.
-    """
-
-    @classmethod
-    def define_schema(cls) -> io.Schema:
-        return io.Schema(
-            node_id="UC_Krea2LayerAblator",
-            display_name="Krea 2 Layer Pinpoint Ablator",
-            category="advanced/conditioning",
-            inputs=[
-                io.Conditioning.Input("conditioning"),
-                io.String.Input("vectors_path", default="krea2_stats/refusal_directions.pt", tooltip="Path to the .pt file containing pre-computed difference vectors for each of the 12 tapped layers."),
-                io.Float.Input("ablation_strength", default=1.0, min=0.0, max=2.0, step=0.05, tooltip="Ablation scale. 1.0 performs pure orthogonal projection (subtraction of the refusal vector component)."),
-                io.String.Input("layers_mask", default="0,0,0,0,0,0,0,1,1,1,1,0", tooltip="12 comma-separated binary integers (0 or 1) selecting which layers undergo orthogonal projection (e.g., '0,0,0,0,0,0,0,1,1,1,1,0' to target deep layers)."),
-            ],
-            outputs=[io.Conditioning.Output()],
-        )
-
-    @classmethod
-    def execute(cls, conditioning, vectors_path: str = "krea2_stats/refusal_directions.pt", ablation_strength: float = 1.0, layers_mask: str = "0,0,0,0,0,0,0,1,1,1,1,0") -> io.NodeOutput:
-        if not os.path.exists(vectors_path):
-            print(f"Warning: Refusal vectors file not found at {vectors_path}. Skipping ablation.")
-            return io.NodeOutput(conditioning)
-
-        refusal_vectors = torch.load(vectors_path).to(torch.float32)
-
-        mask = [int(x.strip()) for x in layers_mask.split(",")]
-        if len(mask) != 12:
-            raise ValueError("Layers mask must contain exactly 12 comma-separated binary digits (0 or 1)")
-
-        modified_cond = []
-        for cond_tensor, extra in conditioning:
-            B, seq, total_dim = cond_tensor.shape
-            num_layers = 12
-            hidden_size = 2560
-
-            unpacked = cond_tensor.view(B, seq, num_layers, hidden_size).permute(0, 2, 1, 3).clone()
-
-            device = cond_tensor.device
-            dtype = cond_tensor.dtype
-
-            for i in range(num_layers):
-                if mask[i] == 1:
-                    v_refuse = refusal_vectors[0, i, :].to(device=device, dtype=torch.float32)
-
-                    norm = torch.norm(v_refuse, p=2)
-                    if norm > 1e-6:
-                        v_hat = v_refuse / norm
-
-                        layer_act = unpacked[:, i, :, :].to(dtype=torch.float32)
-
-                        dot_product = torch.sum(layer_act * v_hat, dim=-1, keepdim=True)
-
-                        projection = dot_product * v_hat
-                        ablated = layer_act - ablation_strength * projection
-
-                        unpacked[:, i, :, :] = ablated.to(dtype=dtype)
-
-            repacked = unpacked.permute(0, 2, 1, 3).reshape(B, seq, total_dim)
-
-            new_extra = extra.copy()
-            modified_cond.append((repacked, new_extra))
-
-        return io.NodeOutput(modified_cond)
-
-
 class UC_EncoderNodesGuide(io.ComfyNode):
     """
     Detailed Markdown formatted documentation and guide for advanced, plus, and scaled-bias encoder nodes.
@@ -1494,16 +1338,14 @@ class UC_EncoderNodesGuide(io.ComfyNode):
                              "- `UC_ConditioningConsensusBlend`: consensus-blends CONDITIONING outputs already produced by separate encoder nodes.\n"
                              "- `UC_TextConsensusBlendConfig`: configures `UC_ConditioningConsensusBlend` through `TEXT_BLEND_CONFIG`.\n\n"
                              "### Specialized encoders\n\n"
-                             "- `UC_MiniMaxH3MediaConfig`: packages ordered timestamped images, native reference videos, optional H3 audio, and optional reference-video skipping (`ref_token_pruning`, `prune_drop_rate`, `prune_vlm_tokens`).\n"
+                             "- `UC_MiniMaxH3MediaConfig`: configures reference video sampling, motion-guidance memory modes, optional reference-video skipping (`ref_token_pruning`, `prune_drop_rate`, `prune_vlm_tokens`), and optional video temporal fusion (`temporal_fusion_mode`, `temporal_density`, `temporal_fusion_method`, `text_blend_config`, `visual_fusion_config`).\n"
                              "- `UC_MiniMaxH3RefTokenPruner`: makes MiniMax H3 skip still, unchanged, or plain areas of a reference video during generation for faster speed and lower GPU memory.\n"
-                             "- `UC_AdvancedMiniMaxH3ImageToVideo`: role-separated MiniMax H3 conditioning for optional first/last frames, native-reference mode, or Qwen visual fusion. Frame and native-reference modes remain mutually exclusive; the node returns CONDITIONING and the matching H3 latent.\n"
-                             "- `UC_MiniMaxH3ClipContinuationEncoder`: extends `UC_AdvancedMiniMaxH3ImageToVideo` with `continuation_media` and a `trim_frames` output so a saved clip ending (latent or decoded frames/audio) pins seamless motion and sound at the start of the new clip.\n"
+                             "- `UC_AdvancedMiniMaxH3ImageToVideo`: role-separated MiniMax H3 conditioning for optional first/last frames, native-reference mode, Qwen visual fusion, and single or batched (`UC_ListToAudioBatch`) multi-audio references (`<Audio 1>..<Audio N>`). Frame and native-reference modes remain mutually exclusive; the node returns CONDITIONING and the matching H3 latent.\n"
+                             "- `UC_MiniMaxH3ClipContinuationEncoder`: extends `UC_AdvancedMiniMaxH3ImageToVideo` with `continuation_media`, `audio_merge_mode` (`replace` or `keep_reference`), and a `trim_frames` output so a saved clip ending (latent or decoded frames/audio) pins seamless motion and sound at the start of the new clip.\n"
                              "- `UC_MiniMaxH3ClipContinuationApply`: attaches a previous clip's ending frames and sound (`continuation_latent` or `continuation_media`) directly onto any MiniMax H3 conditioning and outputs `trim_frames` without re-running the text encoder.\n"
                              "- `UC_MiniMaxH3ClipContinuationSampler`: samples a list of MiniMax H3 segments in a single run, automatically chaining each finished segment's latent tail into the next segment without re-encoding media, and outputs both per-segment latents/trim counts for A/B testing and the combined full-length latent.\n"
                              "- `UC_MiniMaxH3VLMGuide`: experimental CONDITIONING-only guide. Independently encodes a timestamp and image together, then splices them before the existing H3 prompt.\n"
                              "- `UC_MiniMaxH3VLMFrameGuide`: experimental CONDITIONING-only guide. Frame-indexed child of `UC_MiniMaxH3VLMGuide` with zero-based frame indexing (0 is first frame, 1 is second frame, -1 is last frame).\n"
-                             "- `UC_AdvMiniMaxH3ImageToVideoTemporalFusion`: experimental video fusion after separate Qwen encodes. Fuses corresponding video blocks into lane zero; returns CONDITIONING and LATENT.\n"
-                             "- `UC_AdvMiniMaxH3ImageToVideoTemporalTokenFusion`: experimental video fusion of corresponding visual tokens and DeepStack features before Qwen encoding; returns CONDITIONING and LATENT.\n"
                              "- `UC_TextEncodeSystemPrompt`: selectable Flux2 Dev, Klein, Krea2, Z-Image, or Z-Image Thinking text template.\n"
                              "- `UC_WeightedTextEncodeSystemPrompt`: the same selectable text templates with classical `(text:weight)` parsing and final multiplier scaling.\n"
                              "- `UC_TextEncodeLtxv2SystemPrompt`: LTXV2-specific system-prompt encoding with optional image and reference latent.\n"
@@ -1542,7 +1384,7 @@ class UC_EncoderNodesGuide(io.ComfyNode):
                                               "- Original node spatially fuses completed per-source conditioning inside every lane and resolution. TokenFusion alternative instead fuses visual and DeepStack tokens first and runs one conditioning encode there. Both then apply complete-conditioning consensus across encoded resolution samples.\n\n"
                                               "### MiniMax H3\n\n"
                                               "`UC_AdvancedMiniMaxH3ImageToVideo` keeps the existing H3 modes separate through explicit sockets. Connected `first_frame` or `last_frame` inputs select the keyframe path. The `reference_images` autogrow selects native-reference mode and cannot be combined with frame or fusion inputs. The `fusion_images` autogrow is Qwen-only: with Fusion Config disconnected or off its images remain separate numbered pictures, while an active method combines only that group into one picture after any connected frame pictures.\n\n"
-                                              "`UC_MiniMaxH3MediaConfig` accepts a timestamp list or comma-, semicolon-, or newline-delimited string plus an image batch/list or ordered autogrow sockets. It presents those images after existing Pictures as duplicated-frame temporal blocks inside one `<Video 1>` sequence. The encoder applies `vlm_resolution` independently to each image. Timeline images are semantic Qwen conditioning only: they are not VAE encoded, do not become native H3 references, and cannot be fusion targets. Picture fusion remains available, but active mixed Picture and Video fusion requires `grid-deepstack`. User timestamp precision is preserved in Qwen's Video labels; timestamps must remain chronological and within the output duration.\n\n"
+                                              "`UC_MiniMaxH3MediaConfig` configures reference video sampling, motion-guidance memory modes, optional video temporal fusion (`temporal_fusion_mode` set to `conds_fusion` or `token_fusion` with `temporal_density` above 1, paired with optional `text_blend_config` for `consensus` or `visual_fusion_config` for `spatial`), and optional timestamped Picture presentations across `UC_AdvancedMiniMaxH3ImageToVideo`, `UC_MiniMaxH3ClipContinuationEncoder`, and `UC_AdvancedMiniMaxH3RefMediaImageToVideo`. Picture fusion remains available on the encoder, and active simultaneous Picture and Video fusion requires `grid-deepstack`. User timestamp precision is preserved in Qwen's Video labels; timestamps must remain chronological and within the output duration.\n\n"
                                               "Optional config audio requires a MiniMax H3 audio VAE. Qwen receives `<Audio 1>:` before `<Video 1>:`, while the H3 model receives audio-VAE reference rows. For Full Video references, turning on `ref_token_pruning` (`adaptive`, `fixed_rate`, or `threshold`) on `UC_MiniMaxH3MediaConfig` skips still, unchanged, or plain areas of the reference video while keeping moving subjects and detail (and optionally skips the same areas inside the text encoder with `prune_vlm_tokens`). For reference images, use `ref_image_pruning` (`off`, `prune_latent`, `prune_vlm`, or `prune_both`) directly on the MiniMax H3 encoder node. Connect `UC_MiniMaxH3RefTokenPruner` to your model to use skipped latent areas for faster generation and lower GPU memory.\n\n"
                                               "The visible `vlm_resolution` independently prepares every Qwen copy. Frame VAE pixels continue to follow the generation canvas, and native references independently follow `ref_image_size`: `match` limits reference area to the generation canvas and `max` limits the short edge to 2048 pixels. The prompt is passed directly to the native H3 tokenizer without a system template.\n\n"
                                               "The generic advanced visual encoders also recognize `qwen3vl_32b` and use its raw `<Picture N>:` presentation, but provide Qwen-only visual conditioning. They do not create `minimax_keyframes` or an H3 latent. Their numbered placeholders and fused visual slot retain normal behavior. Keep `ref_latent_mode` off; H3 output must resolve to one conditioning batch.\n\n"
@@ -1591,7 +1433,7 @@ class UC_EncoderNodesGuide(io.ComfyNode):
                               "- `dither_mask_cleanup` applies the implemented deterministic paired-cell cleanup pass.\n"
                               "- `spatial_perturbation` ranges from `0.0` through `1.0` and exchanges seeded source assignments while retaining source counts.\n"
                               "- `visual_encoder_path` selects `grid-deepstack` or `legacy-flat`.\n"
-                              "- `save_blended_embeds` writes the final isolated visual-token embedding under the relative `save_path` in ComfyUI's embeddings directory.\n\n"
+                              "- `save_blended_embeds` writes the final isolated visual-token embedding under the relative `save_path` in ComfyUI's embeddings directory, omitting pruned visual rows when MiniMax H3 VLM token pruning is active.\n\n"
                               "### Visual consensus configuration family\n\n"
                               "`UC_AdvancedVisConEncoder` instead receives `UC_VisualConsensusConfiguration`, which combines a complete `UC_VisualFusionConfig` and `UC_AdvancedConsensusConfiguration` without duplicating either configuration's controls. Fusion method `off` disables the spatial stage.\n\n"
                               "`UC_AdvancedVisConEncoderTokenFusion` receives the same configuration and preserves the same lanes, resolution sampling, and consensus stage. Its spatial stage fuses visual and DeepStack tokens before one conditioning encode per lane and resolution; the original node fuses completed per-source conditionings.\n\n"

@@ -7,7 +7,7 @@ import operator
 import os
 import re
 import threading
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from enum import Enum
 from fractions import Fraction
@@ -30,7 +30,7 @@ from comfy.text_encoders.minimax import token_tags_from_embeds_info
 from einops import rearrange
 from PIL import Image, ImageOps, ImageSequence
 
-from .helper_functions import atomic_uel_writer, resize_nchw
+from .helper_functions import atomic_uel_writer, resize_nchw, resolve_contained_path
 from .image_helpers import VIDEO_FRAME_TIMESTAMP_FORMATS, format_video_timestamp, parse_video_timestamps
 from .minimax_h3_cache_helpers import H3EncoderCache, temporal_cache_settings
 from .minimax_h3_guide_helpers import LAYOUT_KEY, build_layout, splice_conditioning
@@ -437,10 +437,14 @@ def tokenize_minimax_h3_media_prompt(clip, text, pictures, picture_timestamps, t
         entries.extend(_minimax_h3_timestamped_video_entries(clip, frames, video_timestamps, timestamp_format))
     if default_video_frames is not None:
         entries.extend(_minimax_h3_timestamped_video_entries(clip, default_video_frames, default_video_timestamps, timestamp_format))
-    if audio:
-        entries.extend(_minimax_h3_text_entries(clip, "<Audio 1>: "))
+    audio_count = (1 if audio else 0) if isinstance(audio, bool) else int(audio or 0)
+    for audio_index in range(1, audio_count + 1):
+        entries.extend(_minimax_h3_text_entries(clip, f"<Audio {audio_index}>: "))
     entries.extend(_minimax_h3_text_entries(clip, text))
     return {"qwen3vl_32b": [entries]}
+
+
+MINIMAX_H3_TEMPORAL_FUSION_MODES = ("off", "conds_fusion", "token_fusion")
 
 
 def build_minimax_h3_media_config(
@@ -461,6 +465,9 @@ def build_minimax_h3_media_config(
     prune_motion_threshold=5.0,
     prune_detail_threshold=1.0,
     prune_vlm_tokens=True,
+    temporal_fusion_mode="off",
+    text_blend_config=None,
+    visual_fusion_config=None,
 ):
     if isinstance(timestamp_format, list):
         timestamp_format = timestamp_format[0] if timestamp_format else "0.0s"
@@ -540,6 +547,25 @@ def build_minimax_h3_media_config(
     if isinstance(prune_vlm_tokens, list):
         prune_vlm_tokens = prune_vlm_tokens[0] if prune_vlm_tokens else True
     prune_vlm_tokens = bool(prune_vlm_tokens)
+    if isinstance(temporal_fusion_mode, list):
+        temporal_fusion_mode = temporal_fusion_mode[0] if temporal_fusion_mode else "off"
+    temporal_fusion_mode = str(temporal_fusion_mode or "off").strip().lower()
+    if temporal_fusion_mode in ("disabled", "none", "false"):
+        temporal_fusion_mode = "off"
+    if temporal_fusion_mode not in MINIMAX_H3_TEMPORAL_FUSION_MODES:
+        raise ValueError(f"Unsupported MiniMax H3 temporal fusion mode: {temporal_fusion_mode}")
+    if isinstance(text_blend_config, list):
+        text_blend_config = text_blend_config[0] if text_blend_config else None
+    if text_blend_config is not None:
+        if not isinstance(text_blend_config, Mapping):
+            raise ValueError("MiniMax H3 text_blend_config must be a mapping.")
+        text_blend_config = dict(text_blend_config)
+    if isinstance(visual_fusion_config, list):
+        visual_fusion_config = visual_fusion_config[0] if visual_fusion_config else None
+    if visual_fusion_config is not None:
+        if not isinstance(visual_fusion_config, Mapping):
+            raise ValueError("MiniMax H3 temporal visual_fusion_config must be a mapping.")
+        visual_fusion_config = dict(visual_fusion_config)
     return {
         "schema_version": 3,
         "timestamps_seconds": tuple(timestamps),
@@ -560,6 +586,9 @@ def build_minimax_h3_media_config(
         "prune_motion_threshold": prune_motion_threshold,
         "prune_detail_threshold": prune_detail_threshold,
         "prune_vlm_tokens": prune_vlm_tokens,
+        "temporal_fusion_mode": temporal_fusion_mode,
+        "text_blend_config": text_blend_config,
+        "temporal_visual_fusion_config": visual_fusion_config,
     }
 
 
@@ -735,9 +764,9 @@ def _validate_minimax_h3_media_config(media_config, output_frame_count):
     return (timestamps, timestamp_format, structure, bool(media_config.get("default_single_visual", False)), int(video_fps), video_latent_mode, int(video_latent_keyframes))
 
 
-def _encode_minimax_h3_audio_reference(audio, audio_vae, cache=None):
+def _validate_minimax_h3_audio_input(audio, audio_vae):
     if audio is None:
-        return None
+        return None, None, None
     while isinstance(audio_vae, (tuple, list)) and len(audio_vae) > 0:
         audio_vae = audio_vae[0]
     if audio_vae is None:
@@ -746,8 +775,26 @@ def _encode_minimax_h3_audio_reference(audio, audio_vae, cache=None):
         raise ValueError("MiniMax H3 audio must contain a waveform tensor.")
     waveform = audio["waveform"]
     sample_rate = audio.get("sample_rate")
-    if waveform.ndim != 3 or waveform.shape[-1] < 1 or not torch.isfinite(waveform).all() or not isinstance(sample_rate, (int, float)) or sample_rate <= 0:
+    if waveform.ndim != 3 or waveform.shape[0] < 1 or waveform.shape[-1] < 1 or not torch.isfinite(waveform).all() or not isinstance(sample_rate, (int, float)) or sample_rate <= 0:
         raise ValueError("MiniMax H3 audio requires a finite [batch, channels, samples] waveform and positive sample rate.")
+    return audio_vae, waveform, sample_rate
+
+
+def _unpack_minimax_h3_audio_tracks(audio, audio_vae) -> list[dict]:
+    """Split a single or batched [B, C, N] audio Mapping into unpadded single-track dicts."""
+    if audio is None:
+        return []
+    _, waveform, sample_rate = _validate_minimax_h3_audio_input(audio, audio_vae)
+    batch_size = int(waveform.shape[0])
+    lengths = audio.get("uc_audio_lengths")
+    use_lengths = (isinstance(lengths, (list, tuple)) and len(lengths) == batch_size and all(isinstance(n, int) and not isinstance(n, bool) and 1 <= n <= waveform.shape[-1] for n in lengths) and max(lengths) == waveform.shape[-1])
+    return [{"waveform": waveform[idx:idx + 1, :, :(lengths[idx] if use_lengths else waveform.shape[-1])], "sample_rate": sample_rate} for idx in range(batch_size)]
+
+
+def _encode_minimax_h3_audio_reference(audio, audio_vae, cache=None):
+    if audio is None:
+        return None
+    audio_vae, waveform, sample_rate = _validate_minimax_h3_audio_input(audio, audio_vae)
     target_rate = getattr(audio_vae, "audio_sample_rate", 32000)
     if sample_rate != target_rate:
         waveform = torchaudio.functional.resample(waveform, sample_rate, target_rate)
@@ -986,18 +1033,10 @@ def minimax_h3_reference_video_size(source_width: int, source_height: int, gener
     return target_width, target_height
 
 
-def prepare_minimax_h3_reference_video(video: torch.Tensor, vae, maximum_frames: int, encode_reference: bool = True, cache=None, generation_width: int | None = None, generation_height: int | None = None) -> tuple[torch.Tensor, dict | None]:
-    """Prepare one 24-fps H3 reference video, matching output resolution when provided."""
-    frame_count = _minimax_h3_reference_video_frame_count(video, maximum_frames)
-    if encode_reference and vae is None:
+def _encode_minimax_h3_video_frames(frames: torch.Tensor, vae, cache=None) -> dict:
+    if vae is None:
         raise ValueError("MiniMax H3 video requires the video VAE input.")
-    source_height, source_width = video.shape[1:3]
-    target_width, target_height = minimax_h3_reference_video_size(source_width, source_height, generation_width, generation_height)
-    samples = video[:frame_count, ..., :3].movedim(-1, 1)
-    samples = comfy.utils.common_upscale(samples, target_width, target_height, "lanczos", "disabled")
-    frames = samples.movedim(1, -1)
-    if not encode_reference:
-        return frames, None
+    frame_count, target_height, target_width = int(frames.shape[0]), int(frames.shape[1]), int(frames.shape[2])
     try:
         latent = vae.encode(frames) if cache is None else cache.encode_vae(vae, frames, media="video")
     except torch.OutOfMemoryError:
@@ -1017,7 +1056,22 @@ def prepare_minimax_h3_reference_video(video: torch.Tensor, vae, maximum_frames:
             raise
     if not torch.is_tensor(latent) or latent.ndim < 5:
         raise ValueError("MiniMax H3 video VAE returned an invalid latent.")
-    return frames, {"kind": "video", "latent_t": latent.shape[2], "latent_h": target_height // 16, "latent_w": target_width // 16, "ref_audio_t": 0, "latent": latent, "audio_latent": None}
+    return {"kind": "video", "latent_t": latent.shape[2], "latent_h": target_height // 16, "latent_w": target_width // 16, "ref_audio_t": 0, "latent": latent, "audio_latent": None}
+
+
+def prepare_minimax_h3_reference_video(video: torch.Tensor, vae, maximum_frames: int, encode_reference: bool = True, cache=None, generation_width: int | None = None, generation_height: int | None = None) -> tuple[torch.Tensor, dict | None]:
+    """Prepare one 24-fps H3 reference video, matching output resolution when provided."""
+    frame_count = _minimax_h3_reference_video_frame_count(video, maximum_frames)
+    if encode_reference and vae is None:
+        raise ValueError("MiniMax H3 video requires the video VAE input.")
+    source_height, source_width = video.shape[1:3]
+    target_width, target_height = minimax_h3_reference_video_size(source_width, source_height, generation_width, generation_height)
+    samples = video[:frame_count, ..., :3].movedim(-1, 1)
+    samples = comfy.utils.common_upscale(samples, target_width, target_height, "lanczos", "disabled")
+    frames = samples.movedim(1, -1)
+    if not encode_reference:
+        return frames, None
+    return frames, _encode_minimax_h3_video_frames(frames, vae, cache=cache)
 
 
 def _minimax_h3_equivalent_square_pool_shape(latent: torch.Tensor, equivalent_resolution: int, latent_frames: int | None) -> tuple[int, int, int]:
@@ -1996,7 +2050,7 @@ def encode_token_fused_visual_sources(clip, token_sources, visual_fusion_config,
     return output
 
 
-def encode_token_fused_visual_slots(clip, canonical_tokens, slot_sources, visual_fusion_config, visual_encoder_path="grid-deepstack", cache=None):
+def encode_token_fused_visual_slots(clip, canonical_tokens, slot_sources, visual_fusion_config, visual_encoder_path="grid-deepstack", cache=None, export_slot_keeps: Mapping[int, Sequence[torch.Tensor | None]] | None = None):
     """Fuse one or more canonical visual slots before one transformer encode."""
     clip.cond_stage_model.reset_clip_options()
     if clip.layer_idx is not None:
@@ -2052,7 +2106,7 @@ def encode_token_fused_visual_slots(clip, canonical_tokens, slot_sources, visual
             position = next(index for index, entry in enumerate(fused_info) if entry is canonical_entry)
             fused_info[position] = replacement
             canonical_images[visual_index] = replacement
-            saved_blocks.append((start, size, fused))
+            saved_blocks.append((start, size, fused, visual_index, grids[0]))
         with qwen3vl_visual_encoder_path(clip, visual_encoder_path):
             conditioning, metadata = _encode_preprocessed_clip_model(clip_model, fused_embeds, attention_mask, num_tokens, fused_info, **({"cache": cache, "visual_encoder_path": visual_encoder_path, "hooks": clip.patcher.forced_hooks} if cache is not None else {}))
             conditioning, metadata = _normalize_token_fused_conditioning(clip, canonical_tokens, conditioning, metadata, fused_info)
@@ -2086,14 +2140,25 @@ def encode_token_fused_visual_slots(clip, canonical_tokens, slot_sources, visual
             hooks.reset()
     if visual_fusion_config.get("save_blended_embeds", False) and last_payload:
         fused_embeds, saved_blocks = last_payload
-        for output_index, (start, size, fused) in enumerate(saved_blocks):
+        for output_index, (start, size, fused, slot_vis_idx, slot_grid) in enumerate(saved_blocks):
             config = visual_fusion_config
             if output_index:
                 config = dict(config)
                 stem, suffix = os.path.splitext(config.get("save_path", "blended_visual_embeds"))
                 config["save_path"] = f"{stem}_{output_index + 1}{suffix}"
-            block = torch.cat([fused_embeds[:, start - 1:start], fused[None], fused_embeds[:, start + size:start + size + 1]], dim=1)
-            save_blended_visual_embeddings([block[batch].detach() for batch in range(block.shape[0])], config, next(iter(canonical_tokens)))
+            interior = fused
+            prune_info = None
+            if export_slot_keeps and slot_vis_idx in export_slot_keeps:
+                from .minimax_h3_reference_media_helpers import combine_vlm_image_keep_masks
+
+                keep_1d = combine_vlm_image_keep_masks(export_slot_keeps[slot_vis_idx], slot_grid)
+                if keep_1d is not None:
+                    if int(keep_1d.numel()) != int(interior.shape[0]):
+                        raise ValueError(f"Pruned visual export mask length {keep_1d.numel()} does not match slot length {interior.shape[0]}.")
+                    prune_info = (int(interior.shape[0]), int(keep_1d.sum().item()))
+                    interior = interior[keep_1d.to(device=interior.device)]
+            block = torch.cat([fused_embeds[:, start - 1:start], interior[None], fused_embeds[:, start + size:start + size + 1]], dim=1)
+            save_blended_visual_embeddings([block[batch].detach() for batch in range(block.shape[0])], config, next(iter(canonical_tokens)), **({"prune_info": prune_info} if prune_info is not None else {}))
     completed_blocks = last_payload[1] if last_payload else []
     summary = ", ".join(f"Picture {visual_index + 1}: {len(alternatives) + 1} sources -> {block[1]} tokens" for (visual_index, alternatives), block in zip(slot_sources, completed_blocks))
     logging.info("TokenFusion visual-token fusion complete: %s, then ran %d conditioning encode%s.", summary or "no Picture slots", len(output), "s" if len(output) != 1 else "")
@@ -2173,7 +2238,7 @@ def execute_token_fusion_visual_conditioning(clip, prompt, images, visual_fusion
 # Visual embedding exports contain one complete prompt-reloadable visual block:
 # the native vision-start input vector, expanded visual input vectors, and the
 # native vision-end input vector. They never contain template or prompt text.
-def save_blended_visual_embeddings(blended_vis_all_batches: list, visual_fusion_config: dict, embedding_key: str = "qwen3vl_8b") -> None:
+def save_blended_visual_embeddings(blended_vis_all_batches: list, visual_fusion_config: dict, embedding_key: str = "qwen3vl_8b", prune_info: tuple[int, int] | None = None) -> None:
     """
     Saves complete visual prompt blocks as standalone Core embeddings.
 
@@ -2212,7 +2277,12 @@ def save_blended_visual_embeddings(blended_vis_all_batches: list, visual_fusion_
     # State dict must contain exactly one layer matching the VLM's dynamic embedding_key
     state_dict = {embedding_key: stacked_vis.contiguous()}
     save_uel_embedding_safetensors(full_save_path, state_dict)
-    logging.info(f"[UC_VisualFusionConfig] Saved visual prompt block as {embedding_key} embedding to: {full_save_path}")
+    prune_suffix = ""
+    if prune_info is not None:
+        from .minimax_h3_reference_media_helpers import _format_prune_delta
+
+        prune_suffix = f" (VLM pruned visual tokens {_format_prune_delta(prune_info[0], prune_info[1])})"
+    logging.info(f"[UC_VisualFusionConfig] Saved visual prompt block as {embedding_key} embedding to: {full_save_path}{prune_suffix}")
 
 
 def save_uel_embedding_safetensors(target_path: str, state_dict: Mapping[str, torch.Tensor]) -> None:
@@ -2248,7 +2318,14 @@ def _visual_token_embedding_blocks(clip, tokens, device: str, cache=None) -> lis
         end = start + visual["size"]
         if start <= 0 or end >= embeds.shape[1]:
             raise ValueError("Visual embedding export found an incomplete expanded visual block.")
-        blocks.append({"interior": embeds[:, start:end, :], "block": embeds[:, start - 1:end + 1, :], "is_video": bool(isinstance(tokens_only[0][placeholder], dict) and tokens_only[0][placeholder].get("minimax_video_block", False))})
+        extra = visual.get("extra")
+        grid_val = extra.get("grid") if isinstance(extra, dict) else extra
+        patch_grid = None
+        if grid_val is not None:
+            vals = grid_val.reshape(-1).tolist() if torch.is_tensor(grid_val) else (list(grid_val) if isinstance(grid_val, (list, tuple)) else [])
+            if len(vals) >= 3:
+                patch_grid = (int(vals[-2]), int(vals[-1]))
+        blocks.append({"interior": embeds[:, start:end, :], "block": embeds[:, start - 1:end + 1, :], "is_video": bool(isinstance(tokens_only[0][placeholder], dict) and tokens_only[0][placeholder].get("minimax_video_block", False)), "grid": patch_grid})
     return blocks
 
 
@@ -2260,9 +2337,28 @@ def _raw_visual_token_embeddings(clip, tokens, device: str, visual_index: int = 
     return blocks[visual_index]["interior"]
 
 
-def save_source_visual_embeddings(clip, tokens, visual_fusion_config: dict, embedding_key: str, device: str, visual_indices: list[int] | None = None, include_video_blocks: bool = False, combine_video_blocks: bool = False, output_index_offset: int = 0, cache=None) -> None:
+def save_source_visual_embeddings(clip, tokens, visual_fusion_config: dict, embedding_key: str, device: str, visual_indices: list[int] | None = None, include_video_blocks: bool = False, combine_video_blocks: bool = False, output_index_offset: int = 0, cache=None, vlm_specs: list[tuple[str, int, list[int] | None]] | None = None, vlm_keeps: list[torch.Tensor | None] | None = None) -> None:
     """Save selected unfused image blocks and, optionally, one MiniMax H3 video sequence."""
     blocks = _visual_token_embedding_blocks(clip, tokens, device, cache=cache)
+    block_keeps: list[torch.Tensor | None] = [None] * len(blocks)
+    if vlm_specs is not None and vlm_keeps is not None and any(k is not None for k in vlm_keeps):
+        if any(b.get("grid") is None for b in blocks):
+            raise ValueError("Pruned visual embedding export requires Qwen3-VL visual grid metadata.")
+        from .minimax_h3_reference_media_helpers import compute_vlm_vision_block_keeps
+
+        block_keeps, _ = compute_vlm_vision_block_keeps(vlm_specs, vlm_keeps, [b["grid"] for b in blocks])
+
+    def _slice_block(visual_index: int) -> tuple[torch.Tensor, tuple[int, int] | None]:
+        blk = blocks[visual_index]
+        keep_1d = block_keeps[visual_index] if visual_index < len(block_keeps) else None
+        if keep_1d is None:
+            return blk["block"], None
+        interior = blk["interior"]
+        if int(keep_1d.numel()) != int(interior.shape[1]):
+            raise ValueError(f"Pruned visual export mask length {keep_1d.numel()} does not match block length {interior.shape[1]}.")
+        kept = interior[:, keep_1d.to(device=interior.device, dtype=torch.bool), :]
+        return torch.cat([blk["block"][:, :1, :], kept, blk["block"][:, -1:, :]], dim=1), (int(interior.shape[1]), int(keep_1d.sum().item()))
+
     indices = [0] if visual_indices is None else list(visual_indices)
     if include_video_blocks:
         indices.extend(index for index, block in enumerate(blocks) if block["is_video"] and index not in indices)
@@ -2276,12 +2372,20 @@ def save_source_visual_embeddings(clip, tokens, visual_fusion_config: dict, embe
             save_name = config.get("save_path", "blended_visual_embeds")
             stem, suffix = os.path.splitext(save_name)
             config["save_path"] = f"{stem}_{output_index_offset + 1}{suffix}"
-        save_blended_visual_embeddings([torch.cat([blocks[index]["block"][batch] for index in video_indices], dim=0).detach() for batch in range(blocks[video_indices[0]]["block"].shape[0])], config, embedding_key)
+        sliced_video = [_slice_block(index) for index in video_indices]
+        any_pruned = any(info is not None for _, info in sliced_video)
+        prune_info = None
+        if any_pruned:
+            total_in = sum(int(blocks[idx]["interior"].shape[1]) if info is None else info[0] for idx, (_, info) in zip(video_indices, sliced_video))
+            total_kept = sum(int(blocks[idx]["interior"].shape[1]) if info is None else info[1] for idx, (_, info) in zip(video_indices, sliced_video))
+            prune_info = (total_in, total_kept)
+        batch_count = sliced_video[0][0].shape[0]
+        save_blended_visual_embeddings([torch.cat([blk_t[batch] for blk_t, _ in sliced_video], dim=0).detach() for batch in range(batch_count)], config, embedding_key, **({"prune_info": prune_info} if prune_info is not None else {}))
         return
     for output_index, visual_index in enumerate(indices):
         if not 0 <= visual_index < len(blocks):
             raise ValueError("Visual embedding export could not locate the requested visual block.")
-        visual_block = blocks[visual_index]["block"]
+        visual_block, prune_info = _slice_block(visual_index)
         config = visual_fusion_config
         saved_index = output_index + output_index_offset
         if saved_index:
@@ -2289,7 +2393,7 @@ def save_source_visual_embeddings(clip, tokens, visual_fusion_config: dict, embe
             save_name = config.get("save_path", "blended_visual_embeds")
             stem, suffix = os.path.splitext(save_name)
             config["save_path"] = f"{stem}_{saved_index + 1}{suffix}"
-        save_blended_visual_embeddings([visual_block[batch].detach() for batch in range(visual_block.shape[0])], config, embedding_key)
+        save_blended_visual_embeddings([visual_block[batch].detach() for batch in range(visual_block.shape[0])], config, embedding_key, **({"prune_info": prune_info} if prune_info is not None else {}))
 
 
 def resolve_embedding_output_path(embeddings_dir: str, file_name: str) -> str:
@@ -2308,7 +2412,7 @@ def resolve_embedding_output_path(embeddings_dir: str, file_name: str) -> str:
     return str(target)
 
 
-def evaluate_conditioning_consensus_blend(sequence_tensors: dict, pooled_tensors: dict, visual_fusion_config: dict = None, device: str = "cpu", visual_ranges: dict = None, embedding_key: str = "qwen3vl_8b", clip=None, tokens_dict: dict = None, visual_indices: dict = None, mask_cache: dict = None, visual_grids: dict = None, cache=None) -> tuple:
+def evaluate_conditioning_consensus_blend(sequence_tensors: dict, pooled_tensors: dict, visual_fusion_config: dict = None, device: str = "cpu", visual_ranges: dict = None, embedding_key: str = "qwen3vl_8b", clip=None, tokens_dict: dict = None, visual_indices: dict = None, mask_cache: dict = None, visual_grids: dict = None, cache=None, export_source_keeps: Sequence[torch.Tensor | None] | None = None) -> tuple:
     """
     Decoupled blending engine focused entirely on isolated visual token spatial fusion.
     Saves the exact isolated visual tensor used in the fused conditioning when
@@ -2384,10 +2488,31 @@ def evaluate_conditioning_consensus_blend(sequence_tensors: dict, pooled_tensors
         reference_block = raw_visual_blocks[0]["block"]
         if any(source["block"].shape != reference_block.shape or not torch.equal(source["block"][:, :1, :], reference_block[:, :1, :]) or not torch.equal(source["block"][:, -1:, :], reference_block[:, -1:, :]) for source in raw_visual_blocks[1:]):
             raise ValueError("Visual embedding export requires matching Qwen vision block boundaries.")
+        keep_1d = None
+        prune_info = None
+        if export_source_keeps:
+            from .minimax_h3_reference_media_helpers import combine_vlm_image_keep_masks
+
+            raw_grid = raw_visual_blocks[0].get("grid")
+            export_grid = (raw_grid[0] // 2, raw_grid[1] // 2) if raw_grid is not None and (raw_grid[0] // 2) * (raw_grid[1] // 2) == expected_visual_length else source_grids[0]
+            keep_1d = combine_vlm_image_keep_masks(export_source_keeps, export_grid)
+            if keep_1d is not None:
+                if int(keep_1d.numel()) != int(expected_visual_length):
+                    raise ValueError(f"Pruned visual export mask length {keep_1d.numel()} does not match fused block length {expected_visual_length}.")
+                prune_info = (int(expected_visual_length), int(keep_1d.sum().item()))
+        exported_batches = []
+        for batch in range(reference_block.shape[0]):
+            fused_interior = fuse_visual_token_sources([source["interior"][batch] for source in raw_visual_blocks], visual_fusion_config, device, mask_cache, expected_visual_length, source_grids, cache=cache)
+            if keep_1d is not None:
+                fused_interior = fused_interior[keep_1d.to(device=fused_interior.device)]
+            exported_batches.append(torch.cat([reference_block[batch, :1, :], fused_interior, reference_block[batch, -1:, :]], dim=0).detach())
         save_blended_visual_embeddings(
-            [torch.cat([reference_block[batch, :1, :], fuse_visual_token_sources([source["interior"][batch] for source in raw_visual_blocks], visual_fusion_config, device, mask_cache, expected_visual_length, source_grids, cache=cache), reference_block[batch, -1:, :]], dim=0).detach() for batch in range(reference_block.shape[0])],
+            exported_batches,
             visual_fusion_config,
             embedding_key,
+            **({
+                "prune_info": prune_info
+            } if prune_info is not None else {}),
         )
 
     # Pooled output is kept pure from reference pass since text is identical
@@ -3102,10 +3227,7 @@ def _contextual_token_weights(text: str):
 def load_vlm_image_tensor(path_str):
     if not path_str:
         return None
-    normalized_path = path_str.strip().replace("\\", "/")
-    normalized_path = os.path.normpath(normalized_path)
-    if not os.path.isabs(normalized_path):
-        normalized_path = os.path.abspath(normalized_path)
+    normalized_path = resolve_contained_path(path_str, label="image_path")
 
     if not os.path.isfile(normalized_path):
         raise FileNotFoundError(f"Invalid image path: {path_str} (resolved to: {normalized_path})")
@@ -3366,7 +3488,7 @@ def _tokenize_visual_consensus_source(clip, source_image, resolution, prompt):
     return tokens
 
 
-def _spatially_fuse_visual_consensus_sources(branches, visual_config, clip, allow_export, cache=None):
+def _spatially_fuse_visual_consensus_sources(branches, visual_config, clip, allow_export, cache=None, export_source_keeps: Sequence[torch.Tensor | None] | None = None):
     keys = [chr(97 + index) for index in range(len(branches))]
     config = dict(visual_config)
     config["save_blended_embeds"] = bool(allow_export and config.get("save_blended_embeds", False))
@@ -3401,6 +3523,9 @@ def _spatially_fuse_visual_consensus_sources(branches, visual_config, clip, allo
             for key, branch in zip(keys, branches)
         },
         cache=cache,
+        **({
+            "export_source_keeps": export_source_keeps
+        } if export_source_keeps else {}),
     )
     metadata = branches[0]["metadata"].copy()
     attention_mask = metadata.get("attention_mask")
@@ -3525,13 +3650,16 @@ def _encode_minimax_h3_section(clip, tokens, visual_path, cache, *, section_kind
     return cache.encode_scheduled(clip, tokens, visual_path, lambda: _encode_scheduled_with_visual_path(clip, tokens, visual_path), section_kind=section_kind, section_id=section_id)
 
 
-def _minimax_h3_stage1_vae(item: dict, cache) -> dict:
+def _minimax_h3_stage0_prepare(item: dict, cache) -> dict:
     clip = item.get("clip")
     vae = item.get("vae")
+    audio_vae = item.get("audio_vae")
     while isinstance(clip, (tuple, list)):
         clip = clip[0] if len(clip) > 0 else None
     while isinstance(vae, (tuple, list)):
         vae = vae[0] if len(vae) > 0 else None
+    while isinstance(audio_vae, (tuple, list)):
+        audio_vae = audio_vae[0] if len(audio_vae) > 0 else None
     width = item.get("width")
     height = item.get("height")
     length = item.get("length")
@@ -3543,6 +3671,8 @@ def _minimax_h3_stage1_vae(item: dict, cache) -> dict:
     multiplier = item.get("multiplier", 1.0)
     ref_image_size = item.get("ref_image_size", "match")
     media_config = item.get("media_config")
+    while isinstance(media_config, (tuple, list)):
+        media_config = media_config[0] if len(media_config) > 0 else None
     ref_video_size = (media_config or {}).get("ref_video_size") or item.get("ref_video_size") or "core"
     vlm_resolution = item.get("vlm_resolution", 384)
     vlm_video_resolution = item.get("vlm_video_resolution", 384)
@@ -3550,13 +3680,31 @@ def _minimax_h3_stage1_vae(item: dict, cache) -> dict:
     continuation_media = item.get("continuation_media")
     audio = item.get("audio")
     token_fusion = item.get("token_fusion", False)
-    temporal_fusion = item.get("temporal_fusion", False)
-    temporal_token_fusion = item.get("temporal_token_fusion", False)
-    text_blend_config = item.get("text_blend_config")
 
     _, flat_references, _ = extract_and_flatten_images(reference_images)
     _, flat_fusion_images, _ = extract_and_flatten_images(fusion_images)
     fusion_socket_batches = extract_image_socket_batches(fusion_images)
+
+    explicit_tf = bool(item.get("temporal_fusion", False))
+    raw_cfg_tf_mode = (media_config or {}).get("temporal_fusion_mode", "off") if isinstance(media_config, Mapping) else "off"
+    cfg_tf_mode = str(raw_cfg_tf_mode or "off").strip().lower()
+    if cfg_tf_mode in ("disabled", "none", "false"):
+        cfg_tf_mode = "off"
+    if cfg_tf_mode not in MINIMAX_H3_TEMPORAL_FUSION_MODES:
+        raise ValueError(f"Unsupported MiniMax H3 temporal fusion mode: {cfg_tf_mode}")
+    temporal_fusion = explicit_tf or (cfg_tf_mode != "off")
+    temporal_token_fusion = bool(item.get("temporal_token_fusion", False)) if explicit_tf else (cfg_tf_mode == "token_fusion")
+    cfg_text_blend = (media_config or {}).get("text_blend_config") if isinstance(media_config, Mapping) else None
+    text_blend_config = item.get("text_blend_config") if item.get("text_blend_config") is not None else cfg_text_blend
+    cfg_temp_vis = (media_config or {}).get("temporal_visual_fusion_config") if isinstance(media_config, Mapping) else None
+    if cfg_temp_vis is not None:
+        if not isinstance(cfg_temp_vis, Mapping):
+            raise ValueError("MiniMax H3 temporal visual_fusion_config must be a mapping.")
+        temporal_visual_config = dict(cfg_temp_vis)
+    elif explicit_tf and not flat_fusion_images and visual_fusion_config is not None:
+        temporal_visual_config = dict(visual_fusion_config)
+    else:
+        temporal_visual_config = {}
     keyframe_mode = first_frame is not None or last_frame is not None
     if continuation_media is not None and first_frame is not None:
         raise ValueError("MiniMax H3 Clip Continuation uses its saved tail frame 0. Disconnect first_frame.")
@@ -3613,71 +3761,64 @@ def _minimax_h3_stage1_vae(item: dict, cache) -> dict:
         video_latent_fps = float(media_config.get("video_latent_fps", 2.0))
         refine_steps = int(media_config.get("refine_steps", 100))
     video_frames = None
-    video_reference = None
-    positioned_video_keyframes = []
+    resolved_video_latent_mode = "off" if video_latent_mode is None else video_latent_mode
+    video_encode_ref = False
     if video is not None:
-        resolved_video_latent_mode = video_latent_mode
-        if resolved_video_latent_mode is None:
-            resolved_video_latent_mode = "off"
         if resolved_video_latent_mode == "even keyframes" and frame_vae_enabled and flat_references:
             raise ValueError("MiniMax H3 even Video keyframes with native reference images require ref_image_size none.")
         if ref_video_size not in ("core", "match"):
             raise ValueError(f"Unsupported MiniMax H3 reference video size: {ref_video_size}")
-        video_frames, video_reference = prepare_minimax_h3_reference_video(
+        video_encode_ref = resolved_video_latent_mode in ("full video", "pooled", "refined")
+        video_frames, _ = prepare_minimax_h3_reference_video(
             video,
             vae,
             frame_count,
-            encode_reference=resolved_video_latent_mode in ("full video", "pooled", "refined"),
+            encode_reference=False,
             cache=cache,
             generation_width=width if ref_video_size == "match" else None,
             generation_height=height if ref_video_size == "match" else None,
         )
-        if resolved_video_latent_mode in ("pooled", "refined") and video_reference is not None:
-            from .model_helpers import _refine_minimax_h3_visual_latent
+        if video_encode_ref and vae is None:
+            raise ValueError("MiniMax H3 video requires the video VAE input.")
+        if resolved_video_latent_mode == "even keyframes" and vae is None:
+            raise ValueError("MiniMax H3 even Video keyframes require the video VAE input.")
 
-            source_latent_t = video_reference["latent"].shape[2]
-            target_latent_frames = max(1, min(source_latent_t, round(source_latent_t * (video_latent_fps / 24.0)))) if "video_latent_fps" in (media_config or {}) else min(source_latent_t, max(1, video_latent_keyframes))
-            target_shape = _minimax_h3_equivalent_square_pool_shape(video_reference["latent"], video_reference_resolution, target_latent_frames)
-            if target_shape == tuple(video_reference["latent"].shape[2:]):
-                pooled_latent = video_reference["latent"].clone()
-            else:
-                pooled_latent = F.adaptive_avg_pool3d(video_reference["latent"].to(torch.float32), target_shape).to(video_reference["latent"].dtype)
-            final_latent = _refine_minimax_h3_visual_latent(video_reference["latent"], pooled_latent, refine_steps) if resolved_video_latent_mode == "refined" else pooled_latent
-            video_reference = {**video_reference, "latent": final_latent, "latent_t": final_latent.shape[2], "latent_h": final_latent.shape[3], "latent_w": final_latent.shape[4]}
-        elif resolved_video_latent_mode == "even keyframes":
-            positioned_video_keyframes = prepare_minimax_h3_positioned_video_keyframes(video, vae, frame_count, width, height, video_latent_keyframes, cache=cache)
     continuation_has_latent = isinstance(continuation_media, Mapping) and continuation_media.get("latent") is not None
     continuation_frames = prepare_minimax_h3_clip_continuation_frames(continuation_media, frame_count) if continuation_media is not None and not continuation_has_latent else None
     if continuation_frames is not None and vae is None:
         raise ValueError("MiniMax H3 Clip Continuation requires a video VAE.")
 
+    audio_merge_mode = str(item.get("audio_merge_mode") or "replace").strip().lower()
+    if audio_merge_mode not in ("replace", "keep_reference"):
+        raise ValueError(f"Unsupported MiniMax H3 continuation audio merge mode: {audio_merge_mode!r}")
+    continuation_audio = continuation_media.get("audio") if (continuation_media is not None and not continuation_has_latent) else None
+    active_audio_tracks = _unpack_minimax_h3_audio_tracks(audio, audio_vae)
+    if active_audio_tracks and continuation_media is not None and audio_merge_mode == "replace":
+        merge_mode = continuation_media.get("video_merge_mode", "replace")
+        cont_audio = continuation_media.get("audio")
+        if merge_mode == "replace" and cont_audio is not None:
+            trimmed_tracks = []
+            for track in active_audio_tracks:
+                sample_rate = track["sample_rate"]
+                if continuation_frames is not None:
+                    tail_samples = round(continuation_frames.shape[0] * sample_rate / 24)
+                elif isinstance(cont_audio, Mapping) and torch.is_tensor(cont_audio.get("waveform")):
+                    tail_samples = cont_audio["waveform"].shape[-1]
+                else:
+                    tail_samples = 0
+                wave = track["waveform"]
+                if wave.shape[-1] > tail_samples:
+                    trimmed_tracks.append({"waveform": wave[..., tail_samples:], "sample_rate": sample_rate})
+            active_audio_tracks = trimmed_tracks
+    _validate_minimax_h3_audio_input(continuation_audio, audio_vae)
+    active_audio = active_audio_tracks[0] if active_audio_tracks else None
+    active_audio_count = len(active_audio_tracks)
+    has_active_audio = active_audio_count > 0
+
     prepared_first = prepare_minimax_h3_frame(first_frame, width, height, "disabled") if first_frame is not None and frame_vae_enabled else None
     prepared_last = prepare_minimax_h3_frame(last_frame, width, height, "center") if last_frame is not None and frame_vae_enabled else None
     prepared_continuation_tail = comfy.utils.common_upscale(continuation_frames[..., :3].movedim(-1, 1), int(width), int(height), "lanczos", "disabled").movedim(1, -1) if continuation_frames is not None else None
     prepared_references = [prepare_minimax_h3_reference_image(image, width, height, ref_image_size) for image in flat_references] if native_reference_mode and frame_vae_enabled else []
-
-    keyframes = []
-    if prepared_continuation_tail is not None:
-        from .model_helpers import h3_pixel_frames_for_latent_steps, h3_step_offsets
-
-        enc_tail = cache.encode_vae(vae, prepared_continuation_tail)
-        steps = int(enc_tail.shape[2])
-        if h3_pixel_frames_for_latent_steps(steps) == continuation_frames.shape[0]:
-            offsets = h3_step_offsets(steps)
-            for p, k in zip(offsets, range(steps)):
-                keyframes.append({"resolved_frame_index": p, "latent": enc_tail[:, :, k:k + 1]})
-        else:
-            first_enc = cache.encode_vae(vae, prepared_continuation_tail[:1])
-            last_enc = cache.encode_vae(vae, prepare_minimax_h3_frame(continuation_frames[-1:], width, height, "center"))
-            keyframes.append({"resolved_frame_index": 0, "latent": first_enc})
-            keyframes.append({"resolved_frame_index": continuation_frames.shape[0] - 1, "latent": last_enc})
-    if prepared_first is not None:
-        keyframes.append({"resolved_frame_index": 0, "latent": cache.encode_vae(vae, prepared_first)})
-    if prepared_last is not None:
-        keyframes.append({"resolved_frame_index": frame_count - 1, "latent": cache.encode_vae(vae, prepared_last)})
-    references = [{"kind": "image", "latent_h": image.shape[1] // 16, "latent_w": image.shape[2] // 16, "latent": cache.encode_vae(vae, image)} for image in prepared_references] if native_reference_mode else []
-    if video_reference is not None:
-        references.append(video_reference)
 
     ref_token_pruning = str((media_config or {}).get("ref_token_pruning", "off") or "off").strip().lower()
     prune_drop_rate = float((media_config or {}).get("prune_drop_rate", 70)) / 100.0
@@ -3693,39 +3834,42 @@ def _minimax_h3_stage1_vae(item: dict, cache) -> dict:
     img_prune_latent = ref_image_pruning in ("prune_latent", "prune_both")
     img_prune_vlm = ref_image_pruning in ("prune_vlm", "prune_both")
 
-    vid_prune_active = ref_token_pruning != "off" and video_reference is not None and video_frames is not None and resolved_video_latent_mode == "full video"
-    ref_prune_masks_by_id = {}
-    img_vlm_keeps = []
+    vid_prune_latent = ref_token_pruning != "off" and video_encode_ref and video_frames is not None
+    vid_prune_vlm = ref_token_pruning != "off" and prune_vlm_tokens and video_frames is not None
+    vid_prune_active = vid_prune_latent or vid_prune_vlm
+    vid_prune_mask = None
     img_sources = prepared_references if prepared_references else (flat_references if native_reference_mode else [])
+    has_latent_img_refs = bool(prepared_references) and native_reference_mode
+    img_prune_masks = [None] * len(img_sources)
+    img_vlm_keeps = [None] * len(img_sources)
     img_prune_jobs = []
     for idx, src_img in enumerate(img_sources):
-        img_ref = references[idx] if (prepared_references and idx < len(references) and references[idx].get("kind") == "image") else None
-        img_vlm_keeps.append(None)
-        if (img_prune_latent and img_ref is not None) or img_prune_vlm:
-            img_prune_jobs.append((idx, src_img[0] if src_img.ndim == 4 else src_img, img_ref))
+        need_latent_mask = img_prune_latent and has_latent_img_refs and idx < len(prepared_references)
+        if need_latent_mask or img_prune_vlm:
+            img_prune_jobs.append((idx, src_img[0] if src_img.ndim == 4 else src_img, need_latent_mask))
 
-    if vid_prune_active or img_prune_jobs:
+    score_fusion_vlm = img_prune_vlm and bool(flat_fusion_images) and not (native_reference_mode and visual_method == "off") and not (fusion_active and keyframe_mode) and (bool(config.get("save_blended_embeds", False)) or not fusion_active)
+    fusion_vlm_keeps = [None] * len(flat_fusion_images)
+    fusion_prune_jobs = [(idx, src_img[0] if src_img.ndim == 4 else src_img) for idx, src_img in enumerate(flat_fusion_images)] if score_fusion_vlm else []
+
+    if vid_prune_active or img_prune_jobs or fusion_prune_jobs:
         from concurrent.futures import ThreadPoolExecutor
 
-        workers = max(1, min(3, int(vid_prune_active) + len(img_prune_jobs)))
+        workers = max(1, min(3, int(vid_prune_active) + len(img_prune_jobs) + len(fusion_prune_jobs)))
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="uc_h3_ref_prune") as pool:
             vid_fut = pool.submit(compute_h3_reference_prune_masks, video_frames, "video", ref_token_pruning, prune_drop_rate, prune_vlm_tokens, motion_threshold=prune_motion_threshold, detail_threshold=prune_detail_threshold) if vid_prune_active else None
-            img_futs = [(idx, img_ref, pool.submit(compute_h3_reference_prune_masks, frames, "image", "threshold", 0.70, img_prune_vlm, detail_threshold=ref_image_prune_threshold)) for idx, frames, img_ref in img_prune_jobs]
+            img_futs = [(idx, need_latent_mask, pool.submit(compute_h3_reference_prune_masks, frames, "image", "threshold", 0.70, img_prune_vlm, detail_threshold=ref_image_prune_threshold)) for idx, frames, need_latent_mask in img_prune_jobs]
+            fusion_futs = [(idx, pool.submit(compute_h3_reference_prune_masks, frames, "image", "threshold", 0.70, True, detail_threshold=ref_image_prune_threshold)) for idx, frames in fusion_prune_jobs]
             if vid_fut is not None:
-                ref_prune_masks_by_id[id(video_reference)] = vid_fut.result()
-            for idx, img_ref, fut in img_futs:
+                vid_prune_mask = vid_fut.result()
+            for idx, need_latent_mask, fut in img_futs:
                 res = fut.result()
-                if img_prune_latent and img_ref is not None:
-                    ref_prune_masks_by_id[id(img_ref)] = res
+                if need_latent_mask:
+                    img_prune_masks[idx] = res
                 if img_prune_vlm:
                     img_vlm_keeps[idx] = res.vlm_keep
-    if positioned_video_keyframes:
-        if continuation_frames is not None:
-            merge_mode = continuation_media.get("video_merge_mode", "replace") if continuation_media is not None else "replace"
-            if merge_mode in ("replace", "prepend"):
-                positioned_video_keyframes = align_minimax_h3_continuation_keyframes(positioned_video_keyframes, continuation_frames.shape[0], merge_mode)
-        keyframes.extend(positioned_video_keyframes)
-        keyframes.sort(key=lambda keyframe: keyframe["resolved_frame_index"])
+            for idx, fut in fusion_futs:
+                fusion_vlm_keeps[idx] = fut.result().vlm_keep
 
     base_vlm_images = []
     if first_frame is not None:
@@ -3753,11 +3897,39 @@ def _minimax_h3_stage1_vae(item: dict, cache) -> dict:
 
     return {
         "clip": clip,
-        "keyframes": keyframes,
-        "references": references,
-        "ref_prune_masks_by_id": ref_prune_masks_by_id,
+        "vae": vae,
+        "audio_vae": audio_vae,
+        "width": width,
+        "height": height,
+        "video": video,
+        "resolved_video_latent_mode": resolved_video_latent_mode,
+        "video_encode_ref": video_encode_ref,
+        "video_latent_keyframes": video_latent_keyframes,
+        "video_reference_resolution": video_reference_resolution,
+        "video_latent_fps": video_latent_fps,
+        "refine_steps": refine_steps,
+        "prepared_first": prepared_first,
+        "prepared_last": prepared_last,
+        "prepared_continuation_tail": prepared_continuation_tail,
+        "prepared_references": prepared_references,
+        "active_audio": active_audio,
+        "active_audio_tracks": active_audio_tracks,
+        "active_audio_count": active_audio_count,
+        "continuation_audio": continuation_audio,
+        "has_active_audio": has_active_audio,
+        "keyframes": [],
+        "references": [],
+        "ref_prune_masks_by_id": {},
+        "vid_prune_latent": vid_prune_latent,
+        "ref_token_pruning": ref_token_pruning if vid_prune_active else "off",
+        "prune_drop_rate": prune_drop_rate,
+        "prune_motion_threshold": prune_motion_threshold,
+        "prune_detail_threshold": prune_detail_threshold,
+        "vid_prune_mask": vid_prune_mask,
+        "img_prune_masks": img_prune_masks,
         "img_vlm_keeps": img_vlm_keeps,
-        "prune_vlm_tokens": (prune_vlm_tokens and vid_prune_active) or (img_prune_vlm and bool(img_sources)),
+        "fusion_vlm_keeps": fusion_vlm_keeps,
+        "prune_vlm_tokens": vid_prune_vlm or (img_prune_vlm and (bool(img_sources) or score_fusion_vlm)),
         "first_frame_present": first_frame is not None,
         "last_frame_present": last_frame is not None,
         "video_frames": video_frames,
@@ -3786,6 +3958,7 @@ def _minimax_h3_stage1_vae(item: dict, cache) -> dict:
         "temporal_fusion": temporal_fusion,
         "temporal_token_fusion": temporal_token_fusion,
         "text_blend_config": text_blend_config,
+        "temporal_visual_config": temporal_visual_config,
         "token_fusion": token_fusion,
         "audio_reference": None,
         "picture_timestamps": picture_timestamps,
@@ -3795,38 +3968,113 @@ def _minimax_h3_stage1_vae(item: dict, cache) -> dict:
     }
 
 
-def _minimax_h3_stage2_audio_vae(item: dict, stage1_res: dict, cache):
-    audio = item.get("audio")
+def _minimax_h3_stage2_vae(item: dict, stage1_res: dict, cache) -> None:
+    vae = stage1_res["vae"]
+    width = stage1_res["width"]
+    height = stage1_res["height"]
+    frame_count = stage1_res["frame_count"]
+    video = stage1_res["video"]
+    video_frames = stage1_res["video_frames"]
+    resolved_video_latent_mode = stage1_res["resolved_video_latent_mode"]
+    video_encode_ref = stage1_res["video_encode_ref"]
+    video_latent_keyframes = stage1_res["video_latent_keyframes"]
+    video_reference_resolution = stage1_res["video_reference_resolution"]
+    video_latent_fps = stage1_res["video_latent_fps"]
+    refine_steps = stage1_res["refine_steps"]
+    media_config = stage1_res["media_config"]
     continuation_media = item.get("continuation_media")
-    audio_vae = item.get("audio_vae")
-    while isinstance(audio_vae, (tuple, list)):
-        audio_vae = audio_vae[0] if len(audio_vae) > 0 else None
     continuation_frames = stage1_res["continuation_frames"]
-    continuation_has_latent = stage1_res["continuation_has_latent"]
+    prepared_continuation_tail = stage1_res["prepared_continuation_tail"]
+    prepared_first = stage1_res["prepared_first"]
+    prepared_last = stage1_res["prepared_last"]
+    prepared_references = stage1_res["prepared_references"]
+    native_reference_mode = stage1_res["native_reference_mode"]
 
-    active_audio = audio
-    if active_audio is not None and continuation_media is not None:
-        merge_mode = continuation_media.get("video_merge_mode", "replace")
-        cont_audio = continuation_media.get("audio")
-        if merge_mode == "replace" and cont_audio is not None:
-            sample_rate = active_audio.get("sample_rate", 32000)
-            if continuation_frames is not None:
-                tail_samples = round(continuation_frames.shape[0] * sample_rate / 24)
-            elif torch.is_tensor(cont_audio.get("waveform")):
-                tail_samples = cont_audio["waveform"].shape[-1]
-            else:
-                tail_samples = 0
-            wave = active_audio.get("waveform")
-            if wave is not None and wave.shape[-1] > tail_samples:
-                active_audio = {"waveform": wave[..., tail_samples:], "sample_rate": sample_rate}
-            else:
-                active_audio = None
+    video_reference = None
+    positioned_video_keyframes = []
+    if video is not None:
+        if video_encode_ref and video_frames is not None:
+            video_reference = _encode_minimax_h3_video_frames(video_frames, vae, cache=cache)
+            if resolved_video_latent_mode in ("pooled", "refined"):
+                from .model_helpers import _refine_minimax_h3_visual_latent
 
-    audio_reference = _encode_minimax_h3_audio_reference(active_audio, audio_vae, cache=cache)
-    stage1_res["audio_reference"] = audio_reference
-    continuation_audio_reference = _encode_minimax_h3_audio_reference(continuation_media.get("audio") if continuation_media is not None else None, audio_vae, cache=cache) if not continuation_has_latent else None
-    if audio_reference is not None:
-        stage1_res["references"].append(audio_reference)
+                source_latent_t = video_reference["latent"].shape[2]
+                target_latent_frames = max(1, min(source_latent_t, round(source_latent_t * (video_latent_fps / 24.0)))) if "video_latent_fps" in (media_config or {}) else min(source_latent_t, max(1, video_latent_keyframes))
+                target_shape = _minimax_h3_equivalent_square_pool_shape(video_reference["latent"], video_reference_resolution, target_latent_frames)
+                if target_shape == tuple(video_reference["latent"].shape[2:]):
+                    pooled_latent = video_reference["latent"].clone()
+                else:
+                    pooled_latent = F.adaptive_avg_pool3d(video_reference["latent"].to(torch.float32), target_shape).to(video_reference["latent"].dtype)
+                final_latent = _refine_minimax_h3_visual_latent(video_reference["latent"], pooled_latent, refine_steps) if resolved_video_latent_mode == "refined" else pooled_latent
+                video_reference = {**video_reference, "latent": final_latent, "latent_t": final_latent.shape[2], "latent_h": final_latent.shape[3], "latent_w": final_latent.shape[4]}
+        elif resolved_video_latent_mode == "even keyframes":
+            positioned_video_keyframes = prepare_minimax_h3_positioned_video_keyframes(video, vae, frame_count, width, height, video_latent_keyframes, cache=cache)
+
+    keyframes = []
+    if prepared_continuation_tail is not None:
+        from .model_helpers import h3_pixel_frames_for_latent_steps, h3_step_offsets
+
+        enc_tail = cache.encode_vae(vae, prepared_continuation_tail)
+        steps = int(enc_tail.shape[2])
+        if h3_pixel_frames_for_latent_steps(steps) == continuation_frames.shape[0]:
+            offsets = h3_step_offsets(steps)
+            for p, k in zip(offsets, range(steps)):
+                keyframes.append({"resolved_frame_index": p, "latent": enc_tail[:, :, k:k + 1]})
+        else:
+            first_enc = cache.encode_vae(vae, prepared_continuation_tail[:1])
+            last_enc = cache.encode_vae(vae, prepare_minimax_h3_frame(continuation_frames[-1:], width, height, "center"))
+            keyframes.append({"resolved_frame_index": 0, "latent": first_enc})
+            keyframes.append({"resolved_frame_index": continuation_frames.shape[0] - 1, "latent": last_enc})
+    if prepared_first is not None:
+        keyframes.append({"resolved_frame_index": 0, "latent": cache.encode_vae(vae, prepared_first)})
+    if prepared_last is not None:
+        keyframes.append({"resolved_frame_index": frame_count - 1, "latent": cache.encode_vae(vae, prepared_last)})
+    references = [{"kind": "image", "latent_h": image.shape[1] // 16, "latent_w": image.shape[2] // 16, "latent": cache.encode_vae(vae, image)} for image in prepared_references] if native_reference_mode else []
+    if video_reference is not None:
+        references.append(video_reference)
+
+    if positioned_video_keyframes:
+        if continuation_frames is not None:
+            merge_mode = continuation_media.get("video_merge_mode", "replace") if continuation_media is not None else "replace"
+            if merge_mode in ("replace", "prepend"):
+                positioned_video_keyframes = align_minimax_h3_continuation_keyframes(positioned_video_keyframes, continuation_frames.shape[0], merge_mode)
+        keyframes.extend(positioned_video_keyframes)
+        keyframes.sort(key=lambda keyframe: keyframe["resolved_frame_index"])
+
+    ref_prune_masks_by_id = {}
+    vid_prune_mask = stage1_res.get("vid_prune_mask")
+    if stage1_res.get("vid_prune_latent") and vid_prune_mask is not None and video_reference is not None:
+        from .minimax_h3_reference_media_helpers import retarget_h3_prune_masks_for_latent
+
+        ref_prune_masks_by_id[id(video_reference)] = retarget_h3_prune_masks_for_latent(
+            vid_prune_mask,
+            video_reference["latent"],
+            mode=stage1_res["ref_token_pruning"],
+            drop_rate=stage1_res["prune_drop_rate"],
+            motion_threshold=stage1_res["prune_motion_threshold"],
+            detail_threshold=stage1_res["prune_detail_threshold"],
+        )
+    for idx, mask_res in enumerate(stage1_res.get("img_prune_masks") or []):
+        if mask_res is not None and idx < len(references) and references[idx].get("kind") == "image":
+            ref_prune_masks_by_id[id(references[idx])] = mask_res
+
+    stage1_res["keyframes"] = keyframes
+    stage1_res["references"] = references
+    stage1_res["ref_prune_masks_by_id"] = ref_prune_masks_by_id
+
+
+def _minimax_h3_stage3_audio_vae(item: dict, stage1_res: dict, cache) -> None:
+    continuation_media = item.get("continuation_media")
+    audio_vae = stage1_res["audio_vae"]
+    continuation_frames = stage1_res["continuation_frames"]
+    active_audio_tracks = stage1_res.get("active_audio_tracks") or ([stage1_res["active_audio"]] if stage1_res.get("active_audio") is not None else [])
+    continuation_audio = stage1_res["continuation_audio"]
+
+    audio_references = [_encode_minimax_h3_audio_reference(track, audio_vae, cache=cache) for track in active_audio_tracks]
+    audio_references = [ref for ref in audio_references if ref is not None]
+    stage1_res["audio_reference"] = audio_references[0] if audio_references else None
+    continuation_audio_reference = _encode_minimax_h3_audio_reference(continuation_audio, audio_vae, cache=cache)
+    stage1_res["references"].extend(audio_references)
     if continuation_audio_reference is not None:
         span_frames = continuation_frames.shape[0] if continuation_frames is not None else int(continuation_media.get("tail_frames", 22))
         end_coord = round((5.0 / 3.0) * float(span_frames))
@@ -3842,7 +4090,8 @@ def _minimax_h3_stage3_clip(item: dict, stage1_res: dict, cache):
         ctx_len = int(context_config.get("context_length", 124))
         ctx_ov = int(context_config.get("context_overlap", 5))
         frame_count = int(stage1_res["frame_count"])
-        if frame_count > ctx_len:
+        seg_lengths = context_config.get("segment_lengths")
+        if frame_count > ctx_len or (seg_lengths and len(seg_lengths) > 1):
             from .minimax_h3_timeline_helpers import slice_h3_timeline_prompt_for_windows
 
             raw_prompt = item.get("prompt") or ""
@@ -3851,9 +4100,15 @@ def _minimax_h3_stage3_clip(item: dict, stage1_res: dict, cache):
                 total_frames=frame_count,
                 context_length=ctx_len,
                 context_overlap=ctx_ov,
-                mode="context_windows",
+                mode="clip_continuation" if seg_lengths else "context_windows",
                 rezero_timestamps=bool(context_config.get("rezero_timestamps", True)),
                 preserve_subject_anchors=bool(context_config.get("preserve_subject_anchors", True)),
+                segment_lengths=seg_lengths,
+                min_segment_overlap_seconds=float(context_config.get("min_segment_overlap_seconds", 0.25)),
+                tail_frames=context_config.get("tail_frames"),
+                trim_trailing_frames=context_config.get("trim_trailing_frames"),
+                prune_summary_prose=bool(context_config.get("prune_summary_prose", False)),
+                straddling_speech_mode=str(context_config.get("straddling_speech_mode", "split_by_words") or "split_by_words"),
             )
             if len(window_prompts) > 1:
                 clip = stage1_res["clip"]
@@ -3910,12 +4165,14 @@ def _minimax_h3_stage3_clip_single(item: dict, stage1_res: dict, cache):
     temporal_fusion = stage1_res["temporal_fusion"]
     temporal_token_fusion = stage1_res["temporal_token_fusion"]
     text_blend_config = stage1_res["text_blend_config"]
+    temporal_visual_config = stage1_res.get("temporal_visual_config") or {}
     token_fusion = stage1_res["token_fusion"]
     fusion_active = stage1_res["fusion_active"]
     keyframe_mode = stage1_res["keyframe_mode"]
     native_reference_mode = stage1_res["native_reference_mode"]
     fusion_socket_batches = stage1_res["fusion_socket_batches"]
-    audio_reference = stage1_res.get("audio_reference")
+    has_active_audio = bool(stage1_res["has_active_audio"]) if "has_active_audio" in stage1_res else (stage1_res.get("audio_reference") is not None)
+    active_audio_count = int(stage1_res.get("active_audio_count", 1 if has_active_audio else 0))
     multiplier = stage1_res["multiplier"]
     picture_timestamps = stage1_res["picture_timestamps"]
     media_timestamp_format = stage1_res["media_timestamp_format"]
@@ -3954,7 +4211,7 @@ def _minimax_h3_stage3_clip_single(item: dict, stage1_res: dict, cache):
                 picture_timestamps,
                 media_timestamp_format,
                 picture_structure,
-                audio=audio_reference is not None,
+                audio=active_audio_count,
                 default_single_visual=default_single_visual,
                 default_video_frames=default_video_frames,
                 default_video_timestamps=default_video_timestamps,
@@ -3962,13 +4219,13 @@ def _minimax_h3_stage3_clip_single(item: dict, stage1_res: dict, cache):
                 continuation_frame_index=(0 if continuation_frames is not None else None),
             )
         if continuation_frames is not None:
-            return tokenize_minimax_h3_media_prompt(clip, text, images, (), "0.00s", MINIMAX_H3_MEDIA_STRUCTURE, audio=audio_reference is not None, default_video_frames=continuation_video_frames, default_video_timestamps=continuation_video_timestamps, continuation_picture=continuation_picture, continuation_frame_index=0)
-        if video_frames is not None or audio_reference is not None:
+            return tokenize_minimax_h3_media_prompt(clip, text, images, (), "0.00s", MINIMAX_H3_MEDIA_STRUCTURE, audio=active_audio_count, default_video_frames=continuation_video_frames, default_video_timestamps=continuation_video_timestamps, continuation_picture=continuation_picture, continuation_frame_index=0)
+        if video_frames is not None or has_active_audio:
             reference_items = [{"type": "image", "data": image} for image in images]
             if video_frames is not None:
                 sample_indices = list(range(0, video_frames.shape[0], 12))
                 reference_items.append({"type": "video", "data": prepare_minimax_h3_vlm_video_frames(video_frames[sample_indices], vlm_video_resolution), "timestamps": [Fraction(index, 24) for index in sample_indices]})
-            if audio_reference is not None:
+            for _ in range(active_audio_count):
                 reference_items.append({"type": "audio"})
             return clip.tokenize(text, minimax_ref_items=reference_items)
         if native_reference_mode:
@@ -3986,7 +4243,8 @@ def _minimax_h3_stage3_clip_single(item: dict, stage1_res: dict, cache):
             raise ValueError("Unsupported MiniMax H3 temporal fusion method.")
         default_consensus = {"blend_preset": "custom", "alignment_method": "index", "consensus_type": "median", "power_alpha": 2.0, "diversity_beta": 0.0, "rescale_norm": True, "global_scale": 1.0}
         settings = resolve_consensus_blend_settings(default_consensus if text_blend_config is None else text_blend_config)
-        enabled = settings["blend_preset"] != "off" if method == "consensus" else stage1_res["visual_method"] != "off"
+        temporal_visual_method = temporal_visual_config.get("visual_fusion_method", "off")
+        enabled = settings["blend_preset"] != "off" if method == "consensus" else temporal_visual_method != "off"
         if continuation_temporal or (density > 1 and enabled):
             indices = minimax_h3_video_sample_indices(video_frames.shape[0], video_fps) if media_config is not None else list(range(0, video_frames.shape[0], 12))
             frame_pairs = continuation_fusion_video[3] if continuation_temporal else minimax_h3_temporal_frame_pairs(video_frames.shape[0], indices, int(density))
@@ -3995,11 +4253,11 @@ def _minimax_h3_stage3_clip_single(item: dict, stage1_res: dict, cache):
             def fuse_video_block(sources, grids, deepstack):
 
                 def compute():
-                    return fuse_temporal_block(sources, method, settings, config, grids, spatial_fuse_callback=fuse_visual_token_sources, position_score_callback=_position_biased_similarity_scores, deepstack_layers=deepstack)
+                    return fuse_temporal_block(sources, method, settings, temporal_visual_config, grids, spatial_fuse_callback=fuse_visual_token_sources, position_score_callback=_position_biased_similarity_scores, deepstack_layers=deepstack)
 
                 if len(sources) == 1 or temporal_token_fusion:
                     return compute()
-                return cache.get_or_compute("encoded_section", {"sources": sources, "grids": grids, "deepstack": deepstack, "method": method, "settings": temporal_cache_settings(method, settings, config), "section": "temporal_post_qwen", "device": str(sources[0].device)}, compute)
+                return cache.get_or_compute("encoded_section", {"sources": sources, "grids": grids, "deepstack": deepstack, "method": method, "settings": temporal_cache_settings(method, settings, temporal_visual_config), "section": "temporal_post_qwen", "device": str(sources[0].device)}, compute)
 
             def temporal_encode(tokens, encode_tokens_callback=None):
                 return encode_temporal_conditioning(
@@ -4018,25 +4276,46 @@ def _minimax_h3_stage3_clip_single(item: dict, stage1_res: dict, cache):
                     cache=cache,
                 )
 
-    def encode_picture_slots(tokens, slots):
+    if fusion_active and temporal_encode is not None and visual_encoder_path != "grid-deepstack":
+        raise ValueError("MiniMax H3 simultaneous Picture fusion and Video temporal fusion requires the grid-deepstack visual encoder path.")
+
+    ref_prune_masks_by_id = stage1_res.get("ref_prune_masks_by_id") or {}
+    vid_prune_mask = stage1_res.get("vid_prune_mask")
+    img_vlm_keeps = stage1_res.get("img_vlm_keeps") or []
+    fusion_vlm_keeps = stage1_res.get("fusion_vlm_keeps") or []
+    vlm_prune_enabled = bool(stage1_res.get("prune_vlm_tokens")) and continuation_frames is None
+    vid_refs = [r for r in stage1_res.get("references") or [] if r.get("kind") in ("video", "video_audio")]
+    vid_v_entry = vid_prune_mask if vid_prune_mask is not None else (ref_prune_masks_by_id.get(id(vid_refs[0])) if vid_refs else None)
+    vid_vlm_keep = vid_v_entry.vlm_keep if (vlm_prune_enabled and vid_v_entry is not None) else None
+
+    def encode_picture_slots(tokens, slots, slot_keeps=None):
 
         def encode(lane_tokens):
-            return encode_token_fused_visual_slots(clip, lane_tokens, slots, config, visual_encoder_path, cache=cache)
+            return encode_token_fused_visual_slots(clip, lane_tokens, slots, config, visual_encoder_path, cache=cache, **({"export_slot_keeps": slot_keeps} if slot_keeps else {}))
 
-        return temporal_encode(tokens, encode) if continuation_temporal else encode(tokens)
+        return temporal_encode(tokens, encode) if temporal_encode is not None else encode(tokens)
 
     video_export_tokens = None
     video_export_offset = 0
+    video_export_img_count = 0
 
     if fusion_active and (keyframe_mode or native_reference_mode):
+        export_slot_keeps: dict[int, list[torch.Tensor | None]] = {}
         if keyframe_mode:
             fusion_slot_batches = [(socket_number - 1, socket_images) for socket_number, socket_images in fusion_socket_batches]
         elif len(base_vlm_images) == 1:
             fusion_slot_batches = [(0, fusion_vlm_images)]
+            if vlm_prune_enabled and config.get("save_blended_embeds", False) and img_vlm_keeps and fusion_vlm_keeps:
+                export_slot_keeps[0] = [img_vlm_keeps[0], *fusion_vlm_keeps]
         elif len(fusion_socket_batches) == 1 and fusion_socket_batches[0][0] == 1 and len(fusion_socket_batches[0][1]) == 1:
             fusion_slot_batches = [(index, fusion_socket_batches[0][1]) for index in range(len(base_vlm_images))]
+            if vlm_prune_enabled and config.get("save_blended_embeds", False) and len(img_vlm_keeps) >= len(base_vlm_images) and fusion_vlm_keeps:
+                export_slot_keeps = {index: [img_vlm_keeps[index], fusion_vlm_keeps[0]] for index in range(len(base_vlm_images))}
         else:
             fusion_slot_batches = [(index, [image]) for index, image in enumerate(fusion_vlm_images[:len(base_vlm_images)])]
+            if vlm_prune_enabled and config.get("save_blended_embeds", False):
+                paired_count = min(len(base_vlm_images), len(fusion_vlm_images), len(img_vlm_keeps), len(fusion_vlm_keeps))
+                export_slot_keeps = {index: [img_vlm_keeps[index], fusion_vlm_keeps[index]] for index in range(paired_count)}
 
         tokenize_callback = lambda text: tokenize_presentation(text, base_vlm_images)
         if token_fusion:
@@ -4049,25 +4328,26 @@ def _minimax_h3_stage3_clip_single(item: dict, stage1_res: dict, cache):
                     branch_images[visual_index] = fusion_image
                     alternatives.append(tokenize_presentation(actual_prompt, branch_images))
                 slot_sources.append((visual_index, alternatives))
-            conditioning = encode_picture_slots(canonical_tokens, slot_sources)
+            conditioning = encode_picture_slots(canonical_tokens, slot_sources, slot_keeps=export_slot_keeps)
             video_export_tokens = canonical_tokens
             video_export_offset = len(slot_sources)
+            video_export_img_count = len(base_vlm_images)
         else:
             raw_prompt = item.get("prompt") or ""
-            conditioning = encode_embedding_classical_scaled_bias(clip, raw_prompt, tokenize_callback=tokenize_callback, visual_encoder_path=visual_encoder_path, encode_callback=temporal_encode if continuation_temporal else None, cache=cache)
+            conditioning = encode_embedding_classical_scaled_bias(clip, raw_prompt, tokenize_callback=tokenize_callback, visual_encoder_path=visual_encoder_path, encode_callback=temporal_encode, cache=cache)
             if len(conditioning) != 1:
                 raise ValueError("MiniMax H3 visual conditioning requires one schedule entry.")
             base_tensor, base_metadata = conditioning[0]
             base_tokens = tokenize_callback(actual_prompt)
             fused_tensor = base_tensor.clone()
-            for visual_index, socket_images in fusion_slot_batches:
+            for slot_out_idx, (visual_index, socket_images) in enumerate(fusion_slot_batches):
                 branches = []
                 branch_sources = [(base_vlm_images[visual_index], base_tensor, base_metadata, base_tokens)]
                 for fusion_image in socket_images:
                     branch_images = list(base_vlm_images)
                     branch_images[visual_index] = fusion_image
                     branch_callback = lambda text, images=branch_images: tokenize_presentation(text, images)
-                    branch_conditioning = encode_embedding_classical_scaled_bias(clip, raw_prompt, tokenize_callback=branch_callback, visual_encoder_path=visual_encoder_path, encode_callback=temporal_encode if continuation_temporal else None, cache=cache)
+                    branch_conditioning = encode_embedding_classical_scaled_bias(clip, raw_prompt, tokenize_callback=branch_callback, visual_encoder_path=visual_encoder_path, encode_callback=temporal_encode, cache=cache)
                     if len(branch_conditioning) != 1:
                         raise ValueError("MiniMax H3 visual fusion requires one conditioning schedule entry.")
                     branch_tensor, branch_metadata = branch_conditioning[0]
@@ -4077,7 +4357,12 @@ def _minimax_h3_stage3_clip_single(item: dict, stage1_res: dict, cache):
                     if visual_range == (0, 0):
                         raise ValueError(f"Could not locate MiniMax H3 picture {visual_index + 1} for fusion.")
                     branches.append({"tensor": tensor, "pooled": metadata.get("pooled_output"), "metadata": metadata, "tokens": tokens, "visual_range": visual_range, "grid": visual_fusion_grid(image, visual_range[1] - visual_range[0], visual_encoder_path == "legacy-flat"), "raw_visual_index": visual_index})
-                slot_conditioning = _spatially_fuse_visual_consensus_sources(branches, config, clip, allow_export=True, cache=cache)
+                slot_config = config
+                if slot_out_idx and config.get("save_blended_embeds", False):
+                    slot_config = dict(config)
+                    stem, suffix = os.path.splitext(slot_config.get("save_path", "blended_visual_embeds"))
+                    slot_config["save_path"] = f"{stem}_{slot_out_idx + 1}{suffix}"
+                slot_conditioning = _spatially_fuse_visual_consensus_sources(branches, slot_config, clip, allow_export=True, cache=cache, export_source_keeps=export_slot_keeps.get(visual_index))
                 slot_tensor = slot_conditioning[0][0]
                 base_range = branches[0]["visual_range"]
                 fused_tensor[:, base_range[0]:base_range[1], :] = slot_tensor[:, base_range[0]:base_range[1], :]
@@ -4085,22 +4370,25 @@ def _minimax_h3_stage3_clip_single(item: dict, stage1_res: dict, cache):
         if video_frames is not None and video_export_tokens is None:
             video_export_tokens = tokenize_callback(actual_prompt)
             video_export_offset = len(fusion_slot_batches)
+            video_export_img_count = len(base_vlm_images)
     elif fusion_active:
+        standalone_keeps = list(fusion_vlm_keeps) if (vlm_prune_enabled and config.get("save_blended_embeds", False) and fusion_vlm_keeps) else None
         if token_fusion:
             canonical_images = [*base_vlm_images, fusion_vlm_images[0]]
             canonical_tokens = tokenize_presentation(actual_prompt, canonical_images)
             visual_index = len(canonical_images) - 1
             alternatives = [tokenize_presentation(actual_prompt, [*base_vlm_images, image]) for image in fusion_vlm_images[1:]]
-            conditioning = encode_picture_slots(canonical_tokens, [(visual_index, alternatives)])
+            conditioning = encode_picture_slots(canonical_tokens, [(visual_index, alternatives)], slot_keeps={visual_index: standalone_keeps} if standalone_keeps else None)
             video_export_tokens = canonical_tokens
             video_export_offset = 1
+            video_export_img_count = len(canonical_images)
         else:
             raw_prompt = item.get("prompt") or ""
             branches = []
             for index, image in enumerate(fusion_vlm_images):
                 branch_images = [*base_vlm_images, image]
                 tokenize_callback = lambda text, images=branch_images: tokenize_presentation(text, images)
-                cond = encode_embedding_classical_scaled_bias(clip, raw_prompt, tokenize_callback=tokenize_callback, visual_encoder_path=visual_encoder_path, encode_callback=temporal_encode if continuation_temporal else None, cache=cache)
+                cond = encode_embedding_classical_scaled_bias(clip, raw_prompt, tokenize_callback=tokenize_callback, visual_encoder_path=visual_encoder_path, encode_callback=temporal_encode, cache=cache)
                 if len(cond) != 1:
                     raise ValueError("MiniMax H3 visual fusion requires one conditioning schedule entry.")
                 tensor, metadata = cond[0]
@@ -4109,66 +4397,75 @@ def _minimax_h3_stage3_clip_single(item: dict, stage1_res: dict, cache):
                 if visual_range == (0, 0):
                     raise ValueError(f"Could not locate the MiniMax H3 visual span for fusion image {index + 1}.")
                 branches.append({"tensor": tensor, "pooled": metadata.get("pooled_output"), "metadata": metadata, "tokens": tokens, "visual_range": visual_range, "grid": visual_fusion_grid(image, visual_range[1] - visual_range[0], visual_encoder_path == "legacy-flat"), "raw_visual_index": len(branch_images) - 1})
-            conditioning = _spatially_fuse_visual_consensus_sources(branches, config, clip, allow_export=True, cache=cache)
+            conditioning = _spatially_fuse_visual_consensus_sources(branches, config, clip, allow_export=True, cache=cache, export_source_keeps=standalone_keeps)
         if video_frames is not None and video_export_tokens is None:
             video_export_tokens = tokenize_presentation(actual_prompt, [*base_vlm_images, fusion_vlm_images[0]])
             video_export_offset = 1
+            video_export_img_count = len(base_vlm_images) + 1
     else:
         presentation_images = [*base_vlm_images, *fusion_vlm_images]
         tokenize_callback = lambda text: tokenize_presentation(text, presentation_images)
         raw_prompt = item.get("prompt") or ""
         active_encode_cb = temporal_encode
-        ref_prune_masks_by_id = stage1_res.get("ref_prune_masks_by_id") or {}
-        img_vlm_keeps = stage1_res.get("img_vlm_keeps") or []
-        if active_encode_cb is None and stage1_res.get("prune_vlm_tokens") and (ref_prune_masks_by_id or any(k is not None for k in img_vlm_keeps)) and continuation_frames is None:
-            from .minimax_h3_reference_media_helpers import qwen3vl_vision_token_prune_scope
-
-            vlm_specs: list[tuple[str, int, list[int] | None]] = []
-            vlm_keeps: list[torch.Tensor | None] = []
-            vid_refs = [r for r in stage1_res.get("references") or [] if r.get("kind") in ("video", "video_audio")]
+        vlm_specs: list[tuple[str, int, list[int] | None]] = []
+        vlm_keeps: list[torch.Tensor | None] = []
+        if vlm_prune_enabled and (vid_vlm_keep is not None or any(k is not None for k in img_vlm_keeps) or any(k is not None for k in fusion_vlm_keeps)):
+            non_kf_keeps = [*img_vlm_keeps, *fusion_vlm_keeps]
             kf_prefix = int(bool(stage1_res.get("first_frame_present"))) + int(bool(stage1_res.get("last_frame_present")))
             for img_idx in range(len(presentation_images)):
                 vlm_specs.append(("image", 1, None))
                 ref_pos = img_idx - kf_prefix
-                vlm_keeps.append(img_vlm_keeps[ref_pos] if 0 <= ref_pos < len(img_vlm_keeps) else None)
+                vlm_keeps.append(non_kf_keeps[ref_pos] if 0 <= ref_pos < len(non_kf_keeps) else None)
             if video_frames is not None:
                 sampled_v = minimax_h3_video_sample_indices(video_frames.shape[0], video_fps)
                 vlm_specs.append(("video", int(video_frames.shape[0]), list(sampled_v)))
-                v_entry = ref_prune_masks_by_id.get(id(vid_refs[0])) if vid_refs else None
-                vlm_keeps.append(v_entry.vlm_keep if v_entry is not None else None)
-            if any(k is not None for k in vlm_keeps):
-                prune_section_inputs = {
-                    "uc_vlm_prune_keeps": [None if k is None else k.bool().cpu() for k in vlm_keeps],
-                    "uc_vlm_prune_specs": [(k, n, None if s is None else list(s)) for k, n, s in vlm_specs],
-                }
+                vlm_keeps.append(vid_vlm_keep)
+        export_prune_kwargs = {"vlm_specs": vlm_specs, "vlm_keeps": vlm_keeps} if any(k is not None for k in vlm_keeps) else {}
+        if active_encode_cb is None and export_prune_kwargs:
+            from .minimax_h3_reference_media_helpers import qwen3vl_vision_token_prune_scope
 
-                def active_encode_cb(tokens, encode_tokens_callback=None):
+            prune_section_inputs = {
+                "uc_vlm_prune_keeps": [None if k is None else k.bool().cpu() for k in vlm_keeps],
+                "uc_vlm_prune_specs": [(k, n, None if s is None else list(s)) for k, n, s in vlm_specs],
+            }
 
-                    def _compute():
-                        prune_state: dict = {}
-                        with qwen3vl_visual_encoder_path(clip, "grid-deepstack"), qwen3vl_vision_token_prune_scope(clip, vlm_specs, vlm_keeps, prune_state):
-                            out_cond = clip.encode_from_tokens_scheduled(tokens)
-                        text_rows = prune_state.get("text_rows")
-                        if text_rows is not None:
-                            out_cond = node_helpers.conditioning_set_values(out_cond, {"uc_ref_prune_text_rows": text_rows})
-                        return out_cond
+            def active_encode_cb(tokens, encode_tokens_callback=None):
 
-                    if cache is not None:
-                        return cache.encode_scheduled(clip, tokens, "grid-deepstack", _compute, section_inputs=prune_section_inputs)
-                    return _compute()
+                def _compute():
+                    prune_state: dict = {}
+                    with qwen3vl_visual_encoder_path(clip, "grid-deepstack"), qwen3vl_vision_token_prune_scope(clip, vlm_specs, vlm_keeps, prune_state):
+                        out_cond = clip.encode_from_tokens_scheduled(tokens)
+                    text_rows = prune_state.get("text_rows")
+                    if text_rows is not None:
+                        cond_vals = {"uc_ref_prune_text_rows": text_rows}
+                        if prune_state.get("vlm_stats") is not None:
+                            cond_vals["uc_ref_prune_vlm_stats"] = prune_state["vlm_stats"]
+                        out_cond = node_helpers.conditioning_set_values(out_cond, cond_vals)
+                    return out_cond
+
+                if cache is not None:
+                    return cache.encode_scheduled(clip, tokens, "grid-deepstack", _compute, section_inputs=prune_section_inputs)
+                return _compute()
 
         conditioning = encode_embedding_classical_scaled_bias(clip, raw_prompt, tokenize_callback=tokenize_callback, visual_encoder_path="grid-deepstack", encode_callback=active_encode_cb, cache=cache)
         if len(conditioning) != 1 and not (temporal_fusion or continuation_temporal):
             raise ValueError("MiniMax H3 visual conditioning requires one schedule entry.")
         if config.get("save_blended_embeds", False) and presentation_images:
             tokens = tokenize_callback(actual_prompt)
-            save_source_visual_embeddings(clip, tokens, config, visual_embedding_key(clip, tokens), comfy.model_management.get_torch_device(), list(range(len(presentation_images))), cache=cache)
+            save_source_visual_embeddings(clip, tokens, config, visual_embedding_key(clip, tokens), comfy.model_management.get_torch_device(), list(range(len(presentation_images))), cache=cache, **export_prune_kwargs)
         if config.get("save_blended_embeds", False) and video_frames is not None:
             tokens = tokenize_callback(actual_prompt)
-            save_source_visual_embeddings(clip, tokens, config, visual_embedding_key(clip, tokens), comfy.model_management.get_torch_device(), [], include_video_blocks=True, combine_video_blocks=config.get("combine_video_embeds", True), output_index_offset=len(presentation_images), cache=cache)
+            save_source_visual_embeddings(clip, tokens, config, visual_embedding_key(clip, tokens), comfy.model_management.get_torch_device(), [], include_video_blocks=True, combine_video_blocks=config.get("combine_video_embeds", True), output_index_offset=len(presentation_images), cache=cache, **export_prune_kwargs)
 
     if config.get("save_blended_embeds", False) and video_export_tokens is not None and video_frames is not None:
-        save_source_visual_embeddings(clip, video_export_tokens, config, visual_embedding_key(clip, video_export_tokens), comfy.model_management.get_torch_device(), [], include_video_blocks=True, combine_video_blocks=config.get("combine_video_embeds", True), output_index_offset=video_export_offset, cache=cache)
+        vid_export_kwargs = {}
+        if vid_vlm_keep is not None:
+            sampled_v = minimax_h3_video_sample_indices(video_frames.shape[0], video_fps)
+            vid_export_kwargs = {
+                "vlm_specs": [*([("image", 1, None)] * video_export_img_count), ("video", int(video_frames.shape[0]), list(sampled_v))],
+                "vlm_keeps": [*([None] * video_export_img_count), vid_vlm_keep],
+            }
+        save_source_visual_embeddings(clip, video_export_tokens, config, visual_embedding_key(clip, video_export_tokens), comfy.model_management.get_torch_device(), [], include_video_blocks=True, combine_video_blocks=config.get("combine_video_embeds", True), output_index_offset=video_export_offset, cache=cache, **vid_export_kwargs)
 
     layout_conditioning = []
     for tensor, metadata in conditioning:
@@ -4176,7 +4473,7 @@ def _minimax_h3_stage3_clip_single(item: dict, stage1_res: dict, cache):
         if not torch.is_tensor(tags) or tags.numel() != tensor.shape[1]:
             raise ValueError(f"MiniMax H3 modality tags do not match the conditioning sequence length: conditioning={tuple(tensor.shape)}, tags={tuple(tags.shape) if torch.is_tensor(tags) else type(tags).__name__}, metadata_keys={sorted(metadata)}.")
         metadata = metadata.copy()
-        empty_padding = not actual_prompt and not base_vlm_images and not fusion_vlm_images and video_frames is None and continuation_frames is None and audio_reference is None
+        empty_padding = not actual_prompt and not base_vlm_images and not fusion_vlm_images and video_frames is None and continuation_frames is None and not has_active_audio
         boundary = 0 if empty_padding else tensor.shape[1] - prompt_length
         metadata[LAYOUT_KEY] = build_layout(tensor, tags, boundary)
         layout_conditioning.append([tensor, metadata])
@@ -4196,30 +4493,11 @@ def _minimax_h3_stage3_clip_single(item: dict, stage1_res: dict, cache):
 
 
 def _package_minimax_h3_entry_stage4(item: dict, stage1_res: dict, conditioning, cache=None):
+    """Package per-window conditioning metadata and reference blocks without sharing window-0 VLM prune masks across multi-window context entries."""
     keyframes = stage1_res["keyframes"]
     references = stage1_res["references"]
     ref_prune_masks_by_id = stage1_res.get("ref_prune_masks_by_id") or {}
-    text_rows = conditioning[0][1].get("uc_ref_prune_text_rows") if (conditioning and len(conditioning[0]) > 1 and isinstance(conditioning[0][1], dict)) else None
-    if (ref_prune_masks_by_id or text_rows is not None) and references:
-        tagged_refs = []
-        any_tagged = False
-        for ref_blk in references:
-            mask_entry = ref_prune_masks_by_id.get(id(ref_blk))
-            if mask_entry is not None:
-                blk = dict(ref_blk)
-                blk["uc_ref_prune"] = {"keep": mask_entry.keep.bool().cpu().clone(), "text_rows": text_rows}
-                tagged_refs.append(blk)
-                any_tagged = True
-            else:
-                tagged_refs.append(ref_blk)
-        if not any_tagged and text_rows is not None:
-            for idx, ref_blk in enumerate(tagged_refs):
-                if ref_blk.get("kind") in ("image", "video", "video_audio"):
-                    blk = dict(ref_blk)
-                    blk["uc_ref_prune"] = {"keep": None, "text_rows": text_rows}
-                    tagged_refs[idx] = blk
-                    break
-        references = tagged_refs
+    keep_by_id = {ref_id: mask_entry.keep.bool().cpu().clone() for ref_id, mask_entry in ref_prune_masks_by_id.items() if mask_entry is not None}
     frame_count = stage1_res["frame_count"]
     continuation_frames = stage1_res["continuation_frames"]
     continuation_has_latent = stage1_res["continuation_has_latent"]
@@ -4240,27 +4518,61 @@ def _package_minimax_h3_entry_stage4(item: dict, stage1_res: dict, conditioning,
         metadata["uc_overlap_frames"] = seg_ov
     if seg_pad is not None:
         metadata["uc_padded_frames"] = seg_pad
-    if references:
-        metadata["minimax_refs"] = references
     if metadata:
         conditioning = node_helpers.conditioning_set_values(conditioning, metadata)
+    if references and conditioning:
+        packaged_cond = []
+        for entry in conditioning:
+            tensor = entry[0]
+            cond_dict = dict(entry[1]) if len(entry) > 1 and isinstance(entry[1], dict) else {}
+            entry_text_rows = cond_dict.get("uc_ref_prune_text_rows")
+            entry_vlm_stats = cond_dict.get("uc_ref_prune_vlm_stats")
+            if keep_by_id or entry_text_rows is not None:
+                tagged_refs = []
+                any_tagged = False
+                for ref_blk in references:
+                    keep_mask = keep_by_id.get(id(ref_blk))
+                    if keep_mask is not None:
+                        blk = dict(ref_blk)
+                        blk["uc_ref_prune"] = {"keep": keep_mask, "text_rows": entry_text_rows, "vlm_stats": entry_vlm_stats}
+                        tagged_refs.append(blk)
+                        any_tagged = True
+                    else:
+                        tagged_refs.append(ref_blk)
+                if not any_tagged and entry_text_rows is not None:
+                    for idx, ref_blk in enumerate(tagged_refs):
+                        if ref_blk.get("kind") in ("image", "video", "video_audio"):
+                            blk = dict(ref_blk)
+                            blk["uc_ref_prune"] = {"keep": None, "text_rows": entry_text_rows, "vlm_stats": entry_vlm_stats}
+                            tagged_refs[idx] = blk
+                            break
+                cond_dict["minimax_refs"] = tagged_refs
+            else:
+                cond_dict["minimax_refs"] = references
+            packaged_cond.append([tensor, cond_dict, *entry[2:]])
+        conditioning = packaged_cond
     if continuation_has_latent:
         from .model_helpers import apply_minimax_h3_clip_continuation
 
         conditioning, _ = apply_minimax_h3_clip_continuation(conditioning, latent, tail_frames=int(continuation_media.get("tail_frames", 22)), audio_tail_frames=0, continuation_media=continuation_media, vae=vae, audio_vae=audio_vae, cache=cache)
 
     cond_meta = conditioning[0][1] if conditioning and len(conditioning[0]) > 1 and isinstance(conditioning[0][1], dict) else {}
+    if keep_by_id or any(isinstance(e[1], Mapping) and e[1].get("uc_ref_prune_text_rows") is not None for e in (conditioning or ()) if len(e) > 1):
+        from .minimax_h3_reference_media_helpers import log_h3_encoder_token_pruning
+
+        log_h3_encoder_token_pruning(cond_meta.get("minimax_refs") or references, conditioning)
     trim_frames = int(cond_meta.get("minimax_trim_frames", cond_meta.get("uc_overlap_frames", latent.get("uc_overlap_frames", 0) if isinstance(latent, dict) else 0)))
     return conditioning, latent, trim_frames
 
 
 def execute_batch_minimax_h3_image_to_video(items: list[dict], enable_caching="all") -> tuple[list, list, list]:
-    """Execute MiniMax H3 encoding across a list of entries in 4 strictly type-ordered stages.
+    """Execute MiniMax H3 encoding across a list of entries in strictly type-ordered stages.
 
     Stages:
-      1. All VAE encoding for entries 0..N-1 (VAE remains loaded once)
-      2. All Audio VAE encoding for entries 0..N-1 (Audio VAE remains loaded once)
-      3. All CLIP VLM encoding for entries 0..N-1 (CLIP remains loaded once)
+      0. CPU validation, frame resizing, and PyAV reference prune masks for entries 0..N-1
+      1. All CLIP VLM encoding for entries 0..N-1 (25.8 GB Qwen3-VL loaded once first)
+      2. All Image/Video VAE encoding for entries 0..N-1 (VAE remains loaded once)
+      3. All Audio VAE encoding for entries 0..N-1 strictly last (Audio VAE loaded once)
       4. Assembly & Packaging in exact original order [0..N-1]
     """
     if not items:
@@ -4273,14 +4585,13 @@ def execute_batch_minimax_h3_image_to_video(items: list[dict], enable_caching="a
             raise ValueError("Advanced MiniMax H3 Image to Video requires the qwen3vl_32b text encoder.")
 
     with H3EncoderCache(enable_caching) as cache:
-        # STAGE 1: VAE across all entries sequentially (VAE loaded in VRAM once!)
-        stage1_results = [_minimax_h3_stage1_vae(item, cache) for item in items]
+        stage_results = [_minimax_h3_stage0_prepare(item, cache) for item in items]
 
         if len(items) > 1:
             first_ctx = items[0].get("context_config")
             if isinstance(first_ctx, Mapping) and first_ctx.get("enabled", True):
                 ctx_len = int(first_ctx.get("context_length", 124))
-                if all(int(res["frame_count"]) <= ctx_len for res in stage1_results):
+                if all(int(res["frame_count"]) <= ctx_len for res in stage_results):
                     logging.warning(
                         "[UC MiniMax H3] Received a %d-item list with context_config active (context_length=%d), but every item is <= %d frames. "
                         "Context windows will be skipped. For automatic Context Windows, connect Context Patcher directly to the Encoder without Timeline Window Splitter.",
@@ -4289,19 +4600,23 @@ def execute_batch_minimax_h3_image_to_video(items: list[dict], enable_caching="a
                         ctx_len,
                     )
 
-        # STAGE 2: Audio VAE across all entries sequentially (Audio VAE loaded in VRAM once!)
-        for i, item in enumerate(items):
-            _minimax_h3_stage2_audio_vae(item, stage1_results[i], cache)
+        # STAGE 1: CLIP across all entries sequentially first (25.8 GB dynamic VBAR model runs before non-dynamic VAEs)
+        clip_results = [_minimax_h3_stage3_clip(item, stage_results[i], cache) for i, item in enumerate(items)]
 
-        # STAGE 3: CLIP across all entries sequentially (CLIP loaded in VRAM once!)
-        stage3_results = [_minimax_h3_stage3_clip(item, stage1_results[i], cache) for i, item in enumerate(items)]
+        # STAGE 2: Image/Video VAE across all entries sequentially
+        for i, item in enumerate(items):
+            _minimax_h3_stage2_vae(item, stage_results[i], cache)
+
+        # STAGE 3: Audio VAE across all entries sequentially strictly last
+        for i, item in enumerate(items):
+            _minimax_h3_stage3_audio_vae(item, stage_results[i], cache)
 
         # STAGE 4: Assemble & package outputs in original list order [0 .. N-1]
         all_conds = []
         all_latents = []
         all_trim_frames = []
         for i, item in enumerate(items):
-            cond, lat, trim = _package_minimax_h3_entry_stage4(item, stage1_results[i], stage3_results[i], cache=cache)
+            cond, lat, trim = _package_minimax_h3_entry_stage4(item, stage_results[i], clip_results[i], cache=cache)
             all_conds.append(cond)
             all_latents.append(lat)
             all_trim_frames.append(trim)
@@ -4334,6 +4649,7 @@ def execute_advanced_minimax_h3_image_to_video(
     continuation_media=None,
     audio=None,
     audio_vae=None,
+    audio_merge_mode="replace",
     token_fusion=False,
     temporal_fusion=False,
     temporal_token_fusion=False,
@@ -4367,6 +4683,7 @@ def execute_advanced_minimax_h3_image_to_video(
         "continuation_media": continuation_media,
         "audio": audio,
         "audio_vae": audio_vae,
+        "audio_merge_mode": audio_merge_mode,
         "token_fusion": token_fusion,
         "temporal_fusion": temporal_fusion,
         "temporal_token_fusion": temporal_token_fusion,
@@ -4375,10 +4692,11 @@ def execute_advanced_minimax_h3_image_to_video(
     if not is_minimax_h3_text_encoder(clip):
         raise ValueError("Advanced MiniMax H3 Image to Video requires the qwen3vl_32b text encoder.")
     if cache is not None:
-        stage1 = _minimax_h3_stage1_vae(item, cache)
-        _minimax_h3_stage2_audio_vae(item, stage1, cache)
-        cond = _minimax_h3_stage3_clip(item, stage1, cache)
-        conditioning, latent, _ = _package_minimax_h3_entry_stage4(item, stage1, cond, cache=cache)
+        prep = _minimax_h3_stage0_prepare(item, cache)
+        cond = _minimax_h3_stage3_clip(item, prep, cache)
+        _minimax_h3_stage2_vae(item, prep, cache)
+        _minimax_h3_stage3_audio_vae(item, prep, cache)
+        conditioning, latent, _ = _package_minimax_h3_entry_stage4(item, prep, cond, cache=cache)
         return conditioning, latent
 
     all_conds, all_latents, _ = execute_batch_minimax_h3_image_to_video([item], enable_caching=enable_caching)

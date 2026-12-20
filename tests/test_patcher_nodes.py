@@ -2004,6 +2004,7 @@ def test_minimax_h3_context_patcher_schema():
     assert inputs["split_conds_to_windows"].default is False
     assert inputs["slice_ref_video"].default is True
     assert inputs["enabled"].default is True
+    assert "context_config" in inputs and inputs["context_config"].optional is True
     assert all(inp.tooltip for inp in schema.inputs)
     assert len(schema.outputs) == 2
     assert [out.id for out in schema.outputs] == ["model", "context_config"]
@@ -2076,6 +2077,40 @@ def test_minimax_h3_context_patcher_execution_and_grid_snapping():
     # Disabled toggle leaves model untouched
     out_disabled = patcher_nodes.UC_MiniMaxH3ContextPatcher.execute(base, context_length=124, enabled=False)
     assert out_disabled.args[0] is base
+
+    # Incoming context_config from H3 Timeline Window Splitter overrides window size/overlap and forwards prompt-slicing flags
+    splitter_cfg = {
+        "enabled": True,
+        "context_length": 158,
+        "context_overlap": 22,
+        "rezero_timestamps": False,
+        "preserve_subject_anchors": False,
+        "min_segment_overlap_seconds": 0.0,
+        "prune_summary_prose": True,
+    }
+    out_forwarded = patcher_nodes.UC_MiniMaxH3ContextPatcher.execute(base, context_length=124, context_overlap=5, context_config=splitter_cfg)
+    fwd_patched, fwd_cfg = out_forwarded.args
+    fwd_handler = fwd_patched.model_options["context_handler"]
+    assert fwd_handler.context_length == 47 and fwd_handler.context_overlap == 7
+    assert fwd_cfg["context_length"] == 158 and fwd_cfg["context_overlap"] == 22
+    assert fwd_cfg["rezero_timestamps"] is False and fwd_cfg["preserve_subject_anchors"] is False
+    assert fwd_cfg["min_segment_overlap_seconds"] == 0.0 and fwd_cfg["prune_summary_prose"] is True
+
+    # Segment-based context_config (e.g. 2 segments, tail_frames=0) drives get_context_windows directly
+    seg_cfg = {"enabled": True, "context_length": 124, "context_overlap": 5, "segment_lengths": [192, 209], "tail_frames": 0}
+    out_seg = patcher_nodes.UC_MiniMaxH3ContextPatcher.execute(base, fuse_method="overlap-linear", context_config=seg_cfg)
+    seg_handler = out_seg.args[0].model_options["context_handler"]
+    seg_wins = seg_handler.get_context_windows(None, torch.zeros(1, 24, 117, 16, 16), {})
+    assert len(seg_wins) == 2
+    assert seg_wins[0].index_list[0] == 0 and seg_wins[0].index_list[-1] == 56 and seg_wins[0].context_overlap == 0
+    assert seg_wins[1].index_list[0] == 57 and seg_wins[1].index_list[-1] == 116 and seg_wins[1].context_overlap == 0
+    assert seg_handler.fuse_method.func(5, context_overlap=0) == [1.0] * 5
+    from types import SimpleNamespace
+
+    short_seg_cfg = {"enabled": True, "context_length": 124, "context_overlap": 5, "segment_lengths": [39, 56], "tail_frames": 0}
+    short_handler = patcher_nodes.UC_MiniMaxH3ContextPatcher.execute(base, context_config=short_seg_cfg).args[0].model_options["context_handler"]
+    fake_base_model = SimpleNamespace(latent_format=SimpleNamespace(temporal_downscale_ratio=4))
+    assert short_handler.should_use_context(fake_base_model, [[]], torch.zeros(1, 24, 29, 16, 16), torch.tensor([1.0]), {}) is True
 
     # Sequential carry-over warmup + joint finish + per-window cache isolation + ref video slicing
     out_seq = patcher_nodes.UC_MiniMaxH3ContextPatcher.execute(base, context_length=22, context_overlap=5, fuse_method="pyramid", sequential_steps=2, carry_frames=5, freenoise=False, slice_ref_video=True, enabled=True)
@@ -2334,12 +2369,14 @@ def test_h3_sol_sparse_attention_matches_eager_sol_and_guards_missing_triton(mon
     assert torch.allclose(actual.float(), expected.float(), atol=2e-2, rtol=2e-2)
 
 
-def test_minimax_h3_ref_token_pruner_end_to_end(tmp_path, monkeypatch):
+def test_minimax_h3_ref_token_pruner_end_to_end(tmp_path, monkeypatch, caplog):
+    import logging
+
     import comfy.conds
     import comfy.context_windows
     from comfy.ldm.minimax import model as minimax_model
     from utils_collection_patcher_test.helpers.helper_functions import atomic_uel_writer
-    from utils_collection_patcher_test.helpers.minimax_h3_reference_media_helpers import compute_h3_reference_prune_masks, qwen3vl_vision_token_prune_scope
+    from utils_collection_patcher_test.helpers.minimax_h3_reference_media_helpers import compute_h3_reference_prune_masks, log_h3_encoder_token_pruning, qwen3vl_vision_token_prune_scope, retarget_h3_prune_masks_for_latent
 
     # 1. Schema & tooltips contract
     schema = patcher_nodes.UC_MiniMaxH3RefTokenPruner.define_schema()
@@ -2446,7 +2483,7 @@ def test_minimax_h3_ref_token_pruner_end_to_end(tmp_path, monkeypatch):
 
     # 5. Pruned layout RoPE preservation + _MiniMaxH3RefPruneWrapper + context-window 3D mask slicing + node execution
     ref_vid_lat = torch.randn(1, 24, 7, 4, 4)
-    refs = [{"kind": "video", "latent": ref_vid_lat, "latent_t": 7, "latent_h": 4, "latent_w": 4, "ref_audio_t": 0, "audio_latent": None, "uc_ref_prune": {"keep": vid_masks.keep, "text_rows": vlm_state["text_rows"]}}]
+    refs = [{"kind": "video", "latent": ref_vid_lat, "latent_t": 7, "latent_h": 4, "latent_w": 4, "ref_audio_t": 0, "audio_latent": None, "uc_ref_prune": {"keep": vid_masks.keep, "text_rows": vlm_state["text_rows"], "vlm_stats": vlm_state["vlm_stats"]}}]
     pruned_lay = patcher_helpers.build_pruned_minimax_h3_layout(6, 7, 4, 4, 14, keyframes=None, refs=refs, text_rows=vlm_state["text_rows"], ref_keeps=[vid_masks.keep])
     full_lay = minimax_model.PackedLayout(8, 7, 4, 4, 14, keyframes=None, refs=refs)
     assert pruned_lay.seq_len == full_lay.seq_len - 2 - (28 - int(vid_masks.keep.sum().item()))
@@ -2463,12 +2500,22 @@ def test_minimax_h3_ref_token_pruner_end_to_end(tmp_path, monkeypatch):
             self.blocks = torch.nn.ModuleList([torch.nn.Identity(), torch.nn.Identity()])
 
         def _cond_video_rows(self, payload, device):
+            if not payload.get("refs"):
+                return None
             return torch.arange(28, device=device, dtype=torch.float32).unsqueeze(1)
+
+    class FakeModel:
+
+        def __init__(self, dm):
+            self.diffusion_model = dm
+
+        def extra_conds(self, **kwargs):
+            return {"minimax_payload": comfy.conds.CONDRegular({"refs": list(kwargs.get("refs") or [])})}
 
     class FakeModelPatcher:
 
         def __init__(self, dm):
-            self.model = types.SimpleNamespace(diffusion_model=dm)
+            self.model = FakeModel(dm)
             self.load_device = torch.device("cpu")
             self.offload_device = torch.device("cpu")
             self.model_options = {"transformer_options": {}}
@@ -2497,6 +2544,8 @@ def test_minimax_h3_ref_token_pruner_end_to_end(tmp_path, monkeypatch):
                 return self.model.diffusion_model
             if name == "diffusion_model._cond_video_rows":
                 return self.model.diffusion_model._cond_video_rows
+            if name == "extra_conds":
+                return self.model.extra_conds
             raise AssertionError(f"Unexpected get_model_object({name!r})")
 
         def add_object_patch(self, name, obj):
@@ -2560,7 +2609,26 @@ def test_minimax_h3_ref_token_pruner_end_to_end(tmp_path, monkeypatch):
         def __call__(self, *a, **kw):
             return fake_exec(*a, **kw)
 
+    caplog.set_level(logging.INFO)
+    caplog.clear()
+    log_h3_encoder_token_pruning(
+        refs,
+        [[torch.zeros(1, 6, 8), {
+            "uc_ref_prune_text_rows": vlm_state["text_rows"],
+            "uc_ref_prune_vlm_stats": vlm_state["vlm_stats"]
+        }]],
+    )
     wrapper(_Exec(), [torch.zeros(1, 24, 7, 4, 4), torch.zeros(1, 32, 2, 14)], torch.tensor([500.0]), torch.zeros(1, 6, 8), {"prefetch_dynamic_vbars": True}, minimax_payload={"refs": refs})
+    # Second denoising step hits _layout_cache and must not duplicate sampler layout logs
+    wrapper(_Exec(), [torch.zeros(1, 24, 7, 4, 4), torch.zeros(1, 32, 2, 14)], torch.tensor([250.0]), torch.zeros(1, 6, 8), {"prefetch_dynamic_vbars": True}, minimax_payload={"refs": refs})
+    prune_logs = [rec.getMessage() for rec in caplog.records if "[UC MiniMax H3 Prune]" in rec.getMessage()]
+    assert len(prune_logs) == 2
+    assert "Encoder (target=VLM+latent, media=image+video):" in prune_logs[0]
+    assert "VLM vision 4 -> 2 (-2, 50.0%" in prune_logs[0] and "image[1] 4->2" in prune_logs[0]
+    assert "Latent masks 28 -> 14 (-14, 50.0%" in prune_logs[0] and "video[1] 28->14" in prune_logs[0]
+    assert "Sampler layout (target=VLM+latent, media=image+video):" in prune_logs[1]
+    assert "ref_latent 28 -> 14 (-14, 50.0%) (video[1] 28->14)" in prune_logs[1]
+    assert "VLM text_seg 8 -> 6 (-2, 25.0%)" in prune_logs[1]
     assert seen["layout"].seq_len == pruned_lay.seq_len
     assert seen["rows"].shape[0] == int(vid_masks.keep.sum().item())
     assert seen["prefetch"] is True
@@ -2575,3 +2643,227 @@ def test_minimax_h3_ref_token_pruner_end_to_end(tmp_path, monkeypatch):
     blk_copy = dict(refs[0])
     assert patcher_helpers._slice_ref_prune_mask_for_window(blk_copy, win) is True
     assert tuple(blk_copy["uc_ref_prune"]["keep"].shape) == (5, 2, 2)
+
+    # 6. Pooled reference latent retargeting preserves unpooled vlm_keep and matches pruned ref_img segment
+    pooled_ref_lat = torch.randn(1, 24, 3, 2, 2)
+    pooled_masks = retarget_h3_prune_masks_for_latent(vid_masks, pooled_ref_lat, mode="fixed_rate", drop_rate=0.50)
+    assert tuple(pooled_masks.keep.shape) == (3, 1, 1)
+    assert pooled_masks.vlm_keep is not None and torch.equal(pooled_masks.vlm_keep, vid_masks.vlm_keep)
+    pooled_refs = [{"kind": "video", "latent": pooled_ref_lat, "latent_t": 3, "latent_h": 2, "latent_w": 2, "ref_audio_t": 0, "audio_latent": None, "uc_ref_prune": {"keep": pooled_masks.keep}}]
+    pooled_lay = patcher_helpers.build_pruned_minimax_h3_layout(6, 7, 4, 4, 14, keyframes=None, refs=pooled_refs, text_rows=None, ref_keeps=[pooled_masks.keep])
+    pooled_ref_segs = [(a, b) for a, b, kind in pooled_lay.segments if kind == "ref_img"]
+    assert len(pooled_ref_segs) == 1 and pooled_ref_segs[0][1] - pooled_ref_segs[0][0] == int(pooled_masks.keep.sum().item())
+
+    # 7. VLM-only ("off") mode with zero visual_refs forwards prune metadata via extra_conds
+    assert "extra_conds" in patched_mp.object_patches
+    vlm_only_stats = {"image": (0, 0, 0), "video": (4, 2, 1)}
+    extra_out = patched_mp.object_patches["extra_conds"](
+        refs=[],
+        uc_ref_prune_text_rows=vlm_state["text_rows"],
+        uc_ref_prune_vlm_stats=vlm_only_stats,
+    )
+    vlm_payload = extra_out["minimax_payload"].cond
+    assert torch.equal(vlm_payload["uc_ref_prune_text_rows"], vlm_state["text_rows"])
+    assert vlm_payload["uc_ref_prune_vlm_stats"] == vlm_only_stats
+    caplog.clear()
+    seen.clear()
+    wrapper(_Exec(), [torch.zeros(1, 24, 7, 4, 4), torch.zeros(1, 32, 2, 14)], torch.tensor([500.0]), torch.zeros(1, 6, 8), {}, minimax_payload=vlm_payload)
+    vlm_only_full_lay = minimax_model.PackedLayout(8, 7, 4, 4, 14, keyframes=None, refs=[])
+    assert torch.equal(seen["layout"].position_ids[:6], vlm_only_full_lay.position_ids[:8][vlm_state["text_rows"]])
+    vlm_only_logs = [rec.getMessage() for rec in caplog.records if "[UC MiniMax H3 Prune]" in rec.getMessage()]
+    assert len(vlm_only_logs) == 1
+    assert "Sampler layout (target=VLM, media=video):" in vlm_only_logs[0]
+
+
+def test_minimax_h3_step_interval_lora_contract(tmp_path, monkeypatch, caplog):
+    import comfy.ldm.minimax.model as core_minimax
+    import comfy.ops
+    from utils_collection_patcher_test.helpers import loader_helpers
+    from utils_collection_patcher_test.helpers.helper_functions import atomic_uel_writer
+
+    class _BaseModelWrap(torch.nn.Module):
+
+        def __init__(self, dm: torch.nn.Module) -> None:
+            super().__init__()
+            self.diffusion_model = dm
+            self.model_config = types.SimpleNamespace(unet_config={"pdd_steps": 1})
+
+    torch.manual_seed(7)
+    dm = core_minimax.MiniMaxH3Model(
+        hidden_size=16,
+        num_layers=1,
+        token_refiner_num_layers=1,
+        num_attention_heads=2,
+        attention_head_dim=8,
+        ffn_hidden_size=32,
+        latents_dim=2,
+        audio_latents_dim=4,
+        patch_size=(1, 2, 2),
+        text_dim=16,
+        timestep_input_dim=8,
+        time_embed_hidden_size=16,
+        time_embed_dim=16,
+        rope_inv_freq_len=16,
+        dtype=torch.float32,
+        device=torch.device("cpu"),
+        operations=comfy.ops.manual_cast,
+    )
+    for param in dm.parameters():
+        torch.nn.init.normal_(param, std=0.02)
+    base_wrap = _BaseModelWrap(dm)
+    base_wrap.train(False)
+    base_mp = comfy.model_patcher.ModelPatcher(base_wrap, load_device=torch.device("cpu"), offload_device=torch.device("cpu"))
+
+    video_dim = dm.final_layer.video_out.weight.shape[0]  # 2 * 1 * 2 * 2 = 8
+    audio_dim = dm.final_layer.audio_out.weight.shape[0]  # 4
+    head_count = 8
+    rank = 4
+
+    fc2_a = torch.randn(rank, 32, dtype=torch.bfloat16)
+    fc2_b = torch.randn(16, rank, dtype=torch.bfloat16)
+    vid_a = torch.randn(rank, 16, dtype=torch.bfloat16)
+    vid_b = torch.zeros(head_count * video_dim, rank, dtype=torch.bfloat16)
+    vid_b[:video_dim] = 1.5
+    vid_b[-video_dim:] = -2.0
+    aud_a = torch.randn(rank, 16, dtype=torch.bfloat16)
+    aud_b = torch.zeros(head_count * audio_dim, rank, dtype=torch.bfloat16)
+    aud_b[:audio_dim] = -1.25
+    aud_b[-audio_dim:] = 2.25
+
+    lora_1 = tmp_path / "h3_step_interval_1.safetensors"
+    with atomic_uel_writer(lora_1, metadata={"source": "unit_contract"}) as writer:
+        writer.write_batch(list({
+            "diffusion_model.blocks.0.mlp.fc2.lora_A.weight": fc2_a,
+            "diffusion_model.blocks.0.mlp.fc2.lora_B.weight": fc2_b,
+            "diffusion_model.final_layer.video_out.basis_proj.lora_A.weight": vid_a,
+            "diffusion_model.final_layer.video_out.basis_proj.lora_B.weight": vid_b,
+            "diffusion_model.final_layer.audio_out.basis_proj.lora_A.weight": aud_a,
+            "diffusion_model.final_layer.audio_out.basis_proj.lora_B.weight": aud_b,
+        }.items()))
+
+    lora_2 = tmp_path / "h3_step_interval_2.safetensors"
+    with atomic_uel_writer(lora_2) as writer:
+        writer.write_batch(list({
+            "diffusion_model.final_layer.video_out.basis_proj.lora_down.weight": vid_a,
+            "diffusion_model.final_layer.video_out.basis_proj.lora_up.weight": vid_b,
+            "diffusion_model.final_layer.video_out.basis_proj.alpha": torch.tensor(float(rank * 2)),
+            "diffusion_model.final_layer.audio_out.basis_proj.lora_down.weight": aud_a,
+            "diffusion_model.final_layer.audio_out.basis_proj.lora_up.weight": aud_b,
+            "diffusion_model.final_layer.audio_out.basis_proj.alpha": torch.tensor(float(rank * 2)),
+        }.items()))
+
+    path_map = {lora_1.name: str(lora_1), lora_2.name: str(lora_2)}
+    monkeypatch.setattr(loader_helpers.folder_paths, "get_full_path_or_raise", lambda _cat, name: path_map[name])
+
+    read_calls = []
+    orig_read = patcher_helpers.read_uel_safetensors_dict
+
+    def _counted_read(path, *a, **kw):
+        read_calls.append(str(path))
+        return orig_read(path, *a, **kw)
+
+    monkeypatch.setattr(patcher_helpers, "read_uel_safetensors_dict", _counted_read)
+
+    caplog.set_level(logging.WARNING)
+    caplog.clear()
+    patched_mp, cache = loader_helpers.load_filtered_lora_for_model(base_mp, lora_1.name, strength_model=1.0, cache=None)
+    patched_mp_cached, cache = loader_helpers.load_filtered_lora_for_model(base_mp, lora_1.name, strength_model=0.5, cache=cache)
+    assert len(read_calls) == 1
+    assert patched_mp_cached is not patched_mp
+    assert not [rec.getMessage() for rec in caplog.records if "not loaded" in rec.getMessage().lower()]
+    assert patched_mp.attachments.get("lora_metadata") == {"source": "unit_contract"}
+
+    # Trunk exclusion of final_layer skips head-patcher installation with zero missing-key warnings
+    caplog.clear()
+    trunk_only_mp, _ = loader_helpers.load_filtered_lora_for_model(base_mp, lora_1.name, strength_model=1.0, layer_filter="final_layer", whitelist=False, cache=cache)
+    assert not [rec.getMessage() for rec in caplog.records if "not loaded" in rec.getMessage().lower()]
+    assert "diffusion_model.final_layer.forward" not in trunk_only_mp.object_patches
+    assert "diffusion_model.blocks.0.mlp.fc2.weight" in trunk_only_mp.patches
+
+    # Execute 7-arg FinalLayer.forward across step 0 and step 3 via positional args[3] transformer_options wrapper
+    x_tokens = torch.randn(5, 16, dtype=torch.float32)
+    t_emb = torch.randn(2, 16, dtype=torch.float32)
+    # Include per-token row-index tensor on video_seg to verify masked modulation compatibility
+    video_seg = (0, 3, torch.tensor([0, 1, 0], dtype=torch.long))
+    audio_seg = (3, 5, 0)
+    grids = (core_minimax.pdd_grid(1, 12.0), core_minimax.pdd_grid(1, 3.0))
+    sigmas = torch.tensor([1.0, 0.9677419, 0.9, 0.6666667, 0.0], dtype=torch.float32)
+
+    base_v, base_a = dm.final_layer(x_tokens, t_emb, video_seg, audio_seg, sigmas[0], sigmas, grids)
+    orig_fc2 = dm.blocks[0].mlp.fc2.weight.detach().clone()
+
+    wrapper = patched_mp.wrappers["diffusion_model"][patcher_helpers.MINIMAX_H3_STEP_INTERVAL_WRAPPER_KEY][0]
+
+    class _Exec:
+        class_obj = dm
+
+        def __init__(self, sigma_val: torch.Tensor) -> None:
+            self.sigma_val = sigma_val
+
+        def __call__(self, _x, _ts, _ctx, _opts, **_kw):
+            return dm.final_layer(x_tokens, t_emb, video_seg, audio_seg, self.sigma_val, sigmas, grids)
+
+    patched_mp.patch_model()
+    try:
+        expected_fc2 = orig_fc2 + (fc2_b.float() @ fc2_a.float())
+        assert torch.allclose(dm.blocks[0].mlp.fc2.weight, expected_fc2, atol=1e-2)
+
+        opts = {"minimax_h3_sigma_shift_video": 12.0, "minimax_h3_sigma_shift_audio": 3.0}
+        step0_v, step0_a = wrapper(_Exec(sigmas[0]), None, None, None, opts)
+        step3_v, step3_a = wrapper(_Exec(sigmas[3]), None, None, None, opts)
+
+        assert not torch.allclose(step0_v, base_v)
+        assert not torch.allclose(step0_a, base_a)
+        assert not torch.allclose(step0_v, step3_v)
+        assert not torch.allclose(step0_a, step3_a)
+
+        shift_mod, scale_mod = dm.final_layer.adaln_proj(t_emb)
+        h_vid = dm.final_layer._modulate(x_tokens, shift_mod, scale_mod, video_seg)
+        w0_v = patcher_helpers._minimax_h3_step_interval_weights(float(sigmas[0]), float(sigmas[1]), 12.0, head_count)
+        b0_v = torch.einsum("n,nor->or", w0_v, vid_b.float().reshape(head_count, video_dim, rank))
+        exp_step0_v = base_v + torch.nn.functional.linear(torch.nn.functional.linear(h_vid, vid_a.float()), b0_v)
+        assert torch.allclose(step0_v, exp_step0_v, atol=1e-5)
+    finally:
+        patched_mp.unpatch_model()
+
+    # Verify clean unpatch restores original FinalLayer.forward and trunk weights
+    restored_v, restored_a = dm.final_layer(x_tokens, t_emb, video_seg, audio_seg, sigmas[0], sigmas, grids)
+    assert torch.allclose(restored_v, base_v)
+    assert torch.allclose(restored_a, base_a)
+    assert torch.allclose(dm.blocks[0].mlp.fc2.weight, orig_fc2)
+
+    # Stack 2 step-interval LoRAs (including lora_down/lora_up + alpha=2*rank -> scale=2.0) and verify clone rebinding
+    stacked_mp, stack_cache = loader_helpers.apply_lora_stack_to_model(
+        base_mp,
+        [
+            {
+                "lora_name": lora_1.name,
+                "strength_model": 1.0,
+                "enabled": True
+            },
+            {
+                "lora_name": lora_2.name,
+                "strength_model": 0.5,
+                "enabled": True
+            },
+        ],
+    )
+    assert len(stack_cache) == 2
+    orig_children = stacked_mp.get_nested_additional_models()
+    assert len(orig_children) == 2
+    assert [id(m) for m in orig_children] == [id(m) for m in stacked_mp.model_patches_models()]
+
+    cloned_mp = stacked_mp.clone()
+    cloned_children = cloned_mp.get_nested_additional_models()
+    assert len(cloned_children) == 2
+    assert [id(m) for m in cloned_children] == [id(m) for m in cloned_mp.model_patches_models()]
+    assert set(id(m) for m in cloned_children).isdisjoint(id(m) for m in orig_children)
+
+    # lora_1 (strength=1.0, scale=1.0) + lora_2 (strength=0.5, alpha=2*rank -> scale=2.0 => eff=1.0) doubles head delta
+    cloned_mp.patch_model()
+    try:
+        c_wrapper = cloned_mp.wrappers["diffusion_model"][patcher_helpers.MINIMAX_H3_STEP_INTERVAL_WRAPPER_KEY][0]
+        stacked_v, _ = c_wrapper(_Exec(sigmas[0]), None, None, None, {"minimax_h3_sigma_shift_video": 12.0, "minimax_h3_sigma_shift_audio": 3.0})
+        assert torch.allclose(stacked_v - base_v, 2.0 * (step0_v - base_v), atol=1e-5)
+    finally:
+        cloned_mp.unpatch_model()

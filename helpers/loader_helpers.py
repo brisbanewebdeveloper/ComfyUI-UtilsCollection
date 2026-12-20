@@ -1,3 +1,5 @@
+import json
+import logging
 import re
 from typing import Any, Sequence
 
@@ -137,6 +139,58 @@ def _maybe_apply_minimax_h3_ref_row_lora(
     return apply_minimax_h3_ref_row_lora(model, lora_path, strength, block_filter=parsed_blocks, whitelist=whitelist)
 
 
+def _is_minimax_h3_model_patcher(model: Any) -> bool:
+    if model is None:
+        return False
+    diffusion_model = model.get_model_object("diffusion_model") if hasattr(model, "get_model_object") else getattr(getattr(model, "model", None), "diffusion_model", None)
+    if diffusion_model is None:
+        return False
+    try:
+        from comfy.ldm.minimax import model as minimax_model
+    except Exception:
+        return False
+    return isinstance(diffusion_model, minimax_model.MiniMaxH3Model)
+
+
+def _maybe_apply_minimax_h3_step_interval_lora(
+    model: Any,
+    lora_path: str,
+    strength: float,
+    *,
+    layer_filter: str = "",
+    block_filter: str = "",
+    whitelist: bool = True,
+    cached_data: tuple[dict[str, torch.Tensor], dict[str, str] | None] | None = None,
+) -> tuple[Any | None, tuple[dict[str, torch.Tensor], dict[str, str]] | None]:
+    """If model is MiniMax H3 and lora_path carries step-interval output heads, apply trunk + final-layer object patch."""
+    if not str(lora_path).lower().endswith(".safetensors") or not _is_minimax_h3_model_patcher(model):
+        return None, None
+    from .patcher_helpers import apply_minimax_h3_step_interval_lora, has_minimax_h3_step_interval_keys, is_minimax_h3_step_interval_lora
+
+    if cached_data is not None:
+        if not has_minimax_h3_step_interval_keys(cached_data[0]):
+            return None, None
+        return apply_minimax_h3_step_interval_lora(
+            model,
+            lora_path,
+            strength,
+            layer_filter=layer_filter,
+            block_filter=block_filter,
+            whitelist=whitelist,
+            cached_data=cached_data,
+        )
+    if not is_minimax_h3_step_interval_lora(lora_path):
+        return None, None
+    return apply_minimax_h3_step_interval_lora(
+        model,
+        lora_path,
+        strength,
+        layer_filter=layer_filter,
+        block_filter=block_filter,
+        whitelist=whitelist,
+    )
+
+
 def load_filtered_lora_for_model(
     model,
     lora_name: str,
@@ -159,6 +213,21 @@ def load_filtered_lora_for_model(
     if cache is not None and cache[0] == lora_path:
         lora = cache[1]
         lora_metadata = cache[2] if len(cache) > 2 else None
+
+    cached_pair = (lora, lora_metadata) if lora is not None else None
+    si_patched, si_loaded = _maybe_apply_minimax_h3_step_interval_lora(
+        model,
+        lora_path,
+        strength_model,
+        layer_filter=layer_filter,
+        block_filter=block_filter,
+        whitelist=whitelist,
+        cached_data=cached_pair,
+    )
+    if si_patched is not None and si_loaded is not None:
+        if lora is None:
+            cache = (lora_path, si_loaded[0], si_loaded[1])
+        return si_patched, cache
 
     if lora is None:
         lora, lora_metadata = comfy.utils.load_torch_file(lora_path, safe_load=True, return_metadata=True)
@@ -190,7 +259,7 @@ def load_sam31_checkpoint(
     embedding_directory=None,
     disable_dynamic=False,
 ):
-    state_dict, metadata = comfy.utils.load_torch_file(checkpoint_path, return_metadata=True)
+    state_dict, metadata = comfy.utils.load_torch_file(checkpoint_path, safe_load=True, return_metadata=True)
     state_dict.pop(_TEXT_PROJECTION_KEY, None)
     dtype_options = {"dtype": torch.float32} if precision == "fp32" else {}
     output = comfy.sd.load_state_dict_guess_config(
@@ -360,6 +429,88 @@ def extract_lora_stack_entries(add_lora_data: Any = None, **kwargs: Any) -> list
     return entries
 
 
+# Strength bounds shared by the flat JSON stack state and the DOM table UI.
+LORA_STACK_STRENGTH_MIN = -100.0
+LORA_STACK_STRENGTH_MAX = 100.0
+LORA_STACK_STRENGTH_DEFAULT = 1.0
+LORA_STACK_MAX_ROWS = 15
+
+# Fillable template emitted on the stack_config output when no stack is set,
+# so a user can copy it, fill in LoRA names, and paste it back into the input.
+LORA_STACK_CONFIG_TEMPLATE = json.dumps(
+    [
+        {
+            "lora_name": "",
+            "strength": LORA_STACK_STRENGTH_DEFAULT,
+            "enabled": True
+        },
+    ],
+    indent=2,
+)
+
+
+def _coerce_lora_stack_row(raw: Any) -> dict[str, Any] | None:
+    """Normalize one raw stack entry to {lora_name, strength, enabled}, or None."""
+    if not isinstance(raw, dict):
+        return None
+    lora_name = raw.get("lora_name")
+    if not lora_name or not str(lora_name).strip():
+        return None
+    strength = raw.get("strength", raw.get("strength_model", LORA_STACK_STRENGTH_DEFAULT))
+    try:
+        strength = float(strength)
+    except (ValueError, TypeError):
+        strength = LORA_STACK_STRENGTH_DEFAULT
+    strength = min(LORA_STACK_STRENGTH_MAX, max(LORA_STACK_STRENGTH_MIN, strength))
+    enabled = raw.get("enabled", True)
+    if isinstance(enabled, str):
+        enabled = enabled.strip().lower() in ("true", "1", "yes")
+    return {
+        "lora_name": str(lora_name).strip(),
+        "strength": strength,
+        "strength_model": strength,
+        "enabled": bool(enabled),
+    }
+
+
+def parse_lora_stack_config(lora_stack_state: Any = "[]", stack_config: Any = None) -> tuple[list[dict[str, Any]], str]:
+    """Parse the flat JSON stack state (and optional stack_config override) into entries.
+
+    ``stack_config`` (an optional connected input) wins when non-empty, so a
+    workflow can drive the stack from a string or JSON link instead of the
+    table. ``lora_stack_state`` is the serialized table state owned by the DOM
+    UI. Returns ``(entries, serialized_config)`` where ``serialized_config`` is
+    the canonical JSON written to the stack_config output (a fillable template
+    when the stack is empty).
+    """
+    source = lora_stack_state
+    if isinstance(stack_config, str) and stack_config.strip():
+        source = stack_config
+
+    rows: Any = None
+    if isinstance(source, str):
+        text = source.strip()
+        if text:
+            try:
+                rows = json.loads(text)
+            except json.JSONDecodeError:
+                rows = None
+    elif isinstance(source, (list, dict)):
+        rows = source
+
+    entries: list[dict[str, Any]] = []
+    if isinstance(rows, dict):
+        rows = [rows]
+    if isinstance(rows, list):
+        for raw in rows[:LORA_STACK_MAX_ROWS]:
+            entry = _coerce_lora_stack_row(raw)
+            if entry is not None:
+                entries.append(entry)
+
+    serialized = json.dumps(entries, indent=2) if entries else LORA_STACK_CONFIG_TEMPLATE
+    return entries, serialized
+
+
 def apply_lora_stack_to_model(
     model: Any,
     lora_entries: Sequence[dict[str, Any]],
@@ -376,12 +527,26 @@ def apply_lora_stack_to_model(
         if not lora_name or not enabled or strength == 0:
             continue
 
+        logging.info("[UtilsCollection LoraStack] Applying '%s' @ %.2f", lora_name, strength)
         lora_path = folder_paths.get_full_path_or_raise("loras", lora_name)
         ref_row_patched = _maybe_apply_minimax_h3_ref_row_lora(model, lora_path, strength)
         if ref_row_patched is not None:
             model = ref_row_patched
             continue
         cached_entry = cache.get(lora_path)
+        si_patched, si_loaded = _maybe_apply_minimax_h3_step_interval_lora(
+            model,
+            lora_path,
+            strength,
+            cached_data=cached_entry,
+        )
+        if si_patched is not None and si_loaded is not None:
+            if cached_entry is None:
+                if len(cache) >= 32:
+                    cache.clear()
+                cache[lora_path] = si_loaded
+            model = si_patched
+            continue
         if cached_entry is not None:
             lora, metadata = cached_entry
         else:

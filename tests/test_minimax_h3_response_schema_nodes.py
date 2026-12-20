@@ -197,6 +197,32 @@ def test_minimax_h3_vlm_response_schema_presets_contract():
     assert jb_instr[len(jb_prefix):].startswith(preset_body[:120])
     assert jb_instr.index(preset_body) < jb_instr.index("## Structured JSON Output Contract") < jb_instr.index("Include <Audio 1> if needed.") < jb_instr.index("## Final JSON Field Mapping")
 
+    # Storyboard ANY2VA dynamic contracts: dual_role_pic1, video_n opener, skeleton task_types defaults, State E audio-only, and State C enum lock.
+    sb_dyn_instr, sb_dyn_schema, sb_dyn_cfg = node.execute("video_timeline_minimax_h3_storyboard_any2va_system_instruction", False, "", "", -1, -1, -1, "preset_default").args
+    assert sb_dyn_cfg["dual_role_pic1"] is True and sb_dyn_cfg["summary_edit_opener"] == "video_n"
+    assert '"task_types":["reference generation"]' in sb_dyn_instr
+    assert "without importing" not in sb_dyn_schema["properties"]["retention_analysis"]["items"]["properties"]["descriptor"]["description"]
+
+    sb_edit_instr, _, _ = node.execute("video_timeline_minimax_h3_storyboard_any2va_system_instruction", False, "", "", 1, 1, 0, "none").args
+    assert '"task_types":["video editing","reference generation"]' in sb_edit_instr
+    assert "honor preset, `system_query`, `user_query`, and user prompt cues for `timeline[*].music` and `timeline[*].sounds` on active segments" in sb_edit_instr
+    assert "populate `timeline[*].speech_lines` ONLY when spoken dialogue or character singing actually exists in the source media or is explicitly requested in `user_query` / the user prompt (never emit unrequested dialogue merely because the preset or `system_query` defines `[SPEECH]` formatting rules, and omit `speech_lines` completely when silent)" in sb_edit_instr
+    assert "Isolate non-replaced `<Video 1>` subjects as their own `<Subject N>` (`provenance_videos: [1]`) (if any actually speak or sing in `<Video 1>` or by explicit user request, attribute their `speech_lines` strictly to their own `<Subject N> (Sx)`; otherwise omit `speech_lines`)" in sb_edit_instr
+    assert "<Subject M>" not in sb_edit_instr and "(Sm)" not in sb_edit_instr
+    assert "4.0-4.5" in sb_edit_instr and "<Subject 2> (S1)" in sb_edit_instr
+    sb_speech_schema = sb_dyn_schema["properties"]["timeline"]["items"]["properties"]["speech_lines"]
+    assert "4.0-4.5" in sb_speech_schema["description"]
+    assert "4.0-4.5" in sb_speech_schema["items"]["properties"]["spoken_content"]["description"]
+    assert "<Subject 2> (S1)" in sb_speech_schema["items"]["properties"]["speaker_alias"]["description"]
+    assert "<Subject 2> (S1)" in sb_dyn_schema["properties"]["standalone_media"]["items"]["properties"]["declaration"]["description"]
+
+    _, _, sb_state_e_cfg = node.execute("video_timeline_minimax_h3_storyboard_any2va_system_instruction", False, "", "", 0, 0, 1, "preset_default").args
+    assert sb_state_e_cfg["required_standalone_audios"] == 1
+
+    _, sb_state_c_schema, sb_state_c_cfg = node.execute("video_timeline_minimax_h3_storyboard_any2va_system_instruction", False, "", "", 0, 0, 0, "none").args
+    assert sb_state_c_cfg["retention_schema_mode"] == "omit"
+    assert sb_state_c_schema["properties"]["summary"]["properties"]["task_types"]["items"]["enum"] == ["reference generation"]
+
 
 def test_minimax_h3_json_to_prompt_contract():
     compiler = utils_nodes.UC_MiniMaxH3JSONToPrompt
@@ -209,13 +235,13 @@ def test_minimax_h3_json_to_prompt_contract():
 
     coord = minimax_h3_vlm_nodes.UC_MiniMaxH3VLMResponseSchemaPresets
 
-    # A. standalone_4: base (relaxed pronouns + em-dash preserved) & storyboard_t2va (optional Audio + storyboard leak check).
+    # A. standalone_4: base (relaxed pronouns + em-dash normalized to comma, bare media prose kept unwrapped) & storyboard_t2va (optional Audio + storyboard leak check).
     _, s4_schema, s4_cfg = coord.execute("video_timeline_minimax_h3_base_system_instruction", False, "", "", -1, -1, -1, "preset_default").args
     s4_doc = {
         "timeline": [{
             "start_seconds": 0.0,
             "end_seconds": 5.0,
-            "visual": "Wide tracking shot — he carries a lantern across dark reeds under moonlight."
+            "visual": "Wide tracking shot — he carries a lantern past Picture 1 across dark reeds under moonlight."
         }],
         "audio_channels": {
             "overall_soundscape": "Night crickets and water ripples.",
@@ -229,7 +255,7 @@ def test_minimax_h3_json_to_prompt_contract():
     assert s4_prompt == text_helpers.compile_h3_base_prompt(s4_state)
     assert s4_prompt.startswith("integrated_multimodal_description:\nTimeline:\n")
     assert "subject_definitions:" not in s4_prompt and "summary:" not in s4_prompt and "retention_analysis:" not in s4_prompt
-    assert "\u2014" in s4_prompt and s4_rep["valid"] is True
+    assert "\u2014" not in s4_prompt and "Wide tracking shot, he carries a lantern past Picture 1" in s4_prompt and "<Picture 1>" not in s4_prompt and s4_rep["valid"] is True
 
     _, sb_schema, sb_cfg = coord.execute("video_timeline_minimax_h3_storyboard_t2va_system_instruction", False, "", "", -1, -1, -1, "preset_default").args
     sb_doc = {
@@ -245,6 +271,86 @@ def test_minimax_h3_json_to_prompt_contract():
     }
     _, _, sb_rep_str = compiler.execute(json.dumps(sb_doc), sb_cfg, "raise_error", 2, 2.5).args
     assert any("Storyboard" in e for e in json.loads(sb_rep_str)["errors"])
+
+    # Chronological (Sx) speaker-order renumbering (including compound (S2,S1) -> (S1,S2) and <Audio 1> sync) + uncompiled validator gate.
+    _, _, sx_aud_cfg = coord.execute("video_timeline_minimax_h3_storyboard_any2va_system_instruction", False, "", "", 0, 0, 1, "preset_default").args
+    sx_doc = {
+        "subjects": [
+            {
+                "id": 1,
+                "description": "a tall man in a charcoal trench coat"
+            },
+            {
+                "id": 2,
+                "description": "a short woman in an olive wool jacket"
+            },
+        ],
+        "standalone_media": [
+            {
+                "media_type": "Audio",
+                "id": 1,
+                "declaration": "the vocal-timbre reference providing voice characteristics and delivery style for <Subject 2> (S2)."
+            },
+        ],
+        "summary": {
+            "task_types": ["reference generation"],
+            "caption": "<Subject 2> and <Subject 1> exchange brief cues inside a quiet concrete corridor using the vocal timbre from <Audio 1>.",
+        },
+        "retention_analysis": [
+            {
+                "target_type": "Audio",
+                "target_id": 1,
+                "marker": "reference",
+                "descriptor": "vocal-timbre reference providing voice characteristics for <Subject 2>"
+            },
+        ],
+        "timeline": [
+            {
+                "start_seconds": 0.0,
+                "end_seconds": 2.0,
+                "visual": "Medium view of <Subject 2> in an olive wool jacket stepping forward inside a concrete corridor under cool overhead lights while <Subject 1> in a charcoal trench coat stands beside the doorway.",
+                "speech_lines": [{
+                    "speaker_alias": "<Subject 2> (S2)",
+                    "language": "English",
+                    "spoken_content": "Hold the line right here."
+                }],
+            },
+            {
+                "start_seconds": 2.0,
+                "end_seconds": 3.5,
+                "visual": "<Subject 1> in a charcoal trench coat turns toward <Subject 2> in an olive wool jacket inside the concrete corridor as steady fluorescent light reflects across the floor.",
+                "speech_lines": [{
+                    "speaker_alias": "<Subject 1> (S1)",
+                    "language": "English",
+                    "spoken_content": "Ready on your mark."
+                }],
+            },
+            {
+                "start_seconds": 3.5,
+                "end_seconds": 5.0,
+                "visual": "<Subject 2> in an olive wool jacket and <Subject 1> in a charcoal trench coat advance down the concrete corridor under cool overhead lights.",
+                "speech_lines": [{
+                    "speaker_alias": "(S2,S1)",
+                    "language": "English",
+                    "spoken_content": "Move forward now."
+                }],
+            },
+        ],
+        "audio_channels": {
+            "overall_soundscape": "Soft boot steps and quiet corridor room tone.",
+            "non_diegetic_music": "N/A",
+        },
+    }
+    sx_prompt, _, sx_rep_str = compiler.execute(json.dumps(sx_doc), sx_aud_cfg, "raise_error", 2, 2.5).args
+    sx_rep = json.loads(sx_rep_str)
+    assert sx_rep["valid"] is True, sx_rep["errors"]
+    assert "for <Subject 2> (S1)." in sx_prompt and "for <Subject 2> (S2)" not in sx_prompt
+    assert "[SPEECH]: <Subject 2> (S1) <d>[English] Hold the line right here.</d>" in sx_prompt
+    assert "[SPEECH]: <Subject 1> (S2) <d>[English] Ready on your mark.</d>" in sx_prompt
+    assert "[SPEECH]: (S1,S2) <d>[English] Move forward now.</d>" in sx_prompt
+    uncompiled_bad_sx = sx_prompt.replace("[SPEECH]: <Subject 2> (S1)", "[SPEECH]: <Subject 2> (S2)", 1).replace("[SPEECH]: <Subject 1> (S2)", "[SPEECH]: <Subject 1> (S1)", 1)
+    bad_sx_rep = h3_helpers.validate_compiled_h3_prompt(uncompiled_bad_sx, sx_aud_cfg)
+    assert bad_sx_rep["valid"] is False and any("found '(S2)' before '(S1)'" in e for e in bad_sx_rep["errors"])
 
     # Segment count & empty visual guard against underspecified or conform-padded stub items.
     _, _, min_seg_cfg = coord.execute("video_timeline_minimax_h3_base_system_instruction", False, "", "", -1, -1, -1, "preset_default", 0, 0, "", 0.5, 2, 2).args
@@ -439,6 +545,21 @@ def test_minimax_h3_json_to_prompt_contract():
                         "language": "English",
                         "spoken_content": "(sighs)"
                     },
+                    {
+                        "speaker_alias": "<Subject 1> (S1)",
+                        "language": "English",
+                        "spoken_content": "chirp, chirp!"
+                    },
+                    {
+                        "speaker_alias": "S2",
+                        "language": "English",
+                        "spoken_content": "Meow"
+                    },
+                    {
+                        "speaker_alias": "<Subject 9> (S3)",
+                        "language": "English",
+                        "spoken_content": "squeak"
+                    },
                 ],
                 "sounds": "[SOUNDS]: Crisp bow rosin friction.",
             },
@@ -459,6 +580,11 @@ def test_minimax_h3_json_to_prompt_contract():
                         "delivery_before": "sings operatically",
                         "language": "Italian",
                         "spoken_content": "Avanti!"
+                    },
+                    {
+                        "speaker_alias": "<Subject 1> (S1)",
+                        "language": "English",
+                        "spoken_content": "Meow, where did you hide the key?"
                     },
                 ],
             },
@@ -482,7 +608,10 @@ def test_minimax_h3_json_to_prompt_contract():
     assert "[Shot 2] [Shot 2]" not in vd_prompt and "[VISUAL]: [VISUAL]:" not in vd_prompt
     assert "[SPEECH]: <Subject 1> (S1) whispers softly <d>[Japanese] Hajimemashou.</d> while <Subject 1> keeps lips closed." in vd_prompt
     assert "[SPEECH]: <Subject 1> (S1,S2) sings operatically <d>[Italian] Avanti!</d>" in vd_prompt
+    assert "[SPEECH]: <Subject 1> (S1) <d>[English] Meow, where did you hide the key?</d>" in vd_prompt
     assert "(No dialogue)" not in vd_prompt and "(sighs)" not in vd_prompt
+    assert "chirp, chirp!" not in vd_prompt and "<d>[English] Meow</d>" not in vd_prompt and "<d>[English] squeak</d>" not in vd_prompt
+    assert "[SOUNDS]: Crisp bow rosin friction. <Subject 1> produces a chirp sound. Distinct meow animal vocalization. Distinct squeak animal vocalization." in vd_prompt
 
     # E. ANY2VA Variant B (<Audio 1>: reference with (S1)) + Variant E (weakly_referenced) + missing retention check.
     any_var_be = {
@@ -781,6 +910,83 @@ def test_minimax_h3_json_to_prompt_contract():
     assert "[Shot 3]" not in snap_prompt
     assert any("6.50s" in w for w in snap_parsed_rep["warnings"])
 
+    # K. Storyboard ANY2VA State C provenance strip, UC-9 attribute-transfer dual-provenance auto-repair & Video backfill, and video editing fully_preserved rejection.
+    _, _, sb_state_c_cfg = coord.execute("video_timeline_minimax_h3_storyboard_any2va_system_instruction", False, "", "", 0, 0, 0, "none").args
+    sb_state_c_doc = {
+        "subjects": [{
+            "id": 1,
+            "description": "a potter in a linen apron",
+            "provenance_mode": "referenced",
+            "provenance_pictures": [1]
+        }],
+        "summary": {
+            "task_types": ["reference generation"],
+            "caption": "<Subject 1> shapes wet clay on a wheel."
+        },
+        "timeline": [{
+            "start_seconds": 0.0,
+            "end_seconds": 4.0,
+            "visual": "<Subject 1> centers the wet clay smoothly."
+        }],
+        "audio_channels": {
+            "overall_soundscape": "Soft wheel hum.",
+            "non_diegetic_music": "N/A"
+        },
+    }
+    sb_c_prompt, _, sb_c_rep = compiler.execute(json.dumps(sb_state_c_doc), sb_state_c_cfg, "raise_error", 2, 2.5).args
+    assert "referenced from <Picture 1>" not in sb_c_prompt and json.loads(sb_c_rep)["valid"] is True
+
+    _, sb_dyn_schema, sb_dyn_cfg = coord.execute("video_timeline_minimax_h3_storyboard_any2va_system_instruction", False, "", "", -1, -1, -1, "preset_default").args
+    uc9_doc = {
+        "subjects": [{
+            "id": 1,
+            "description": "a silver-haired swordsman in a cobalt cloak",
+            "provenance_mode": "referenced",
+            "provenance_pictures": [1],
+            "provenance_videos": [1]
+        }],
+        "summary": {
+            "task_types": ["video editing", "reference generation"],
+            "caption": "The target video is an edited version of <Video 1> where <Subject 1> crosses the stone courtyard."
+        },
+        "retention_analysis": [
+            {
+                "target_type": "Subject",
+                "target_id": 1,
+                "marker": "attribute_transfer",
+                "descriptor": "face, hair, and cobalt cloak from <Picture 1> performing the target role"
+            },
+            {
+                "target_type": "Video",
+                "target_id": 1,
+                "marker": "partially_preserved",
+                "descriptor": "courtyard environment, lighting, camera movement, and choreography across the full target duration"
+            },
+        ],
+        "timeline": [{
+            "start_seconds": 0.0,
+            "end_seconds": 4.0,
+            "visual": "<Subject 1> strides across sunlit flagstones with the cobalt cloak sweeping behind."
+        }],
+        "audio_channels": {
+            "overall_soundscape": "Bootsteps on flagstones.",
+            "non_diegetic_music": "N/A"
+        },
+    }
+    conformed_uc9, ok_uc9 = textgen_helpers.conform_and_validate_response_schema(json.dumps(uc9_doc), sb_dyn_schema)
+    assert ok_uc9 is True
+    uc9_prompt, _, uc9_rep_str = compiler.execute(conformed_uc9, sb_dyn_cfg, "raise_error", 2, 2.5).args
+    assert "<Subject 1> is a silver-haired swordsman in a cobalt cloak, referenced from <Picture 1>." in uc9_prompt
+    assert "and <Video 1>." not in uc9_prompt
+    assert "<Video 1> is " in uc9_prompt
+    assert json.loads(uc9_rep_str)["valid"] is True
+
+    uc9_bad = json.loads(json.dumps(uc9_doc))
+    uc9_bad["retention_analysis"][1]["marker"] = "fully_preserved"
+    _, _, uc9_bad_rep_str = compiler.execute(json.dumps(uc9_bad), sb_dyn_cfg, "raise_error", 2, 2.5).args
+    uc9_bad_rep = json.loads(uc9_bad_rep_str)
+    assert uc9_bad_rep["valid"] is False and any("fully_preserved" in e for e in uc9_bad_rep["errors"])
+
 
 def test_minimax_h3_timeline_window_splitter_and_encoder_context_config():
     splitter = minimax_h3_vlm_nodes.UC_MiniMaxH3TimelineWindowSplitter
@@ -804,7 +1010,7 @@ def test_minimax_h3_timeline_window_splitter_and_encoder_context_config():
                        "overall_soundscape:\nWarm tiled kitchen acoustics.\n\n"
                        "non_diegetic_music:\nPlayful acoustic guitar.")
     ctx_cfg = {"enabled": True, "context_length": 124, "context_overlap": 39}
-    win_prompts, win_lengths, win_count, total_frames, preview = splitter.execute(
+    win_prompts, win_lengths, win_count, total_frames, preview, out_ctx_cfg = splitter.execute(
         prompt=detailed_prompt,
         total_length=0,
         context_length=73,
@@ -813,9 +1019,14 @@ def test_minimax_h3_timeline_window_splitter_and_encoder_context_config():
         rezero_timestamps=True,
         preserve_subject_anchors=True,
         context_config=ctx_cfg,
+        straddling_speech_mode="split_by_words",
     ).args
     assert total_frames == 243  # 10.00s -> 240 -> snapped to 17*14 + 5 = 243
     assert win_count == 3 and len(win_prompts) == 3 and win_lengths == [124, 124, 124]
+    assert out_ctx_cfg["enabled"] is True and out_ctx_cfg["context_length"] == 124 and out_ctx_cfg["context_overlap"] == 39
+    assert out_ctx_cfg["rezero_timestamps"] is True and out_ctx_cfg["preserve_subject_anchors"] is True
+    assert out_ctx_cfg["min_segment_overlap_seconds"] == 0.25 and out_ctx_cfg["prune_summary_prose"] is False
+    assert out_ctx_cfg["straddling_speech_mode"] == "split_by_words"
     assert "subject_definitions:" in win_prompts[-1] and "overall_soundscape:" in win_prompts[-1]
     assert "[00.00s-" in win_prompts[-1] and "[Shot 1]" in win_prompts[-1]
     assert "Marco leans over the butcher block" not in win_prompts[-1]
@@ -830,7 +1041,7 @@ def test_minimax_h3_timeline_window_splitter_and_encoder_context_config():
                          "[07.50s-10.00s]:\n[VISUAL]: <Subject 1> sighs while <Subject 2> curls up.\n\n"
                          "overall_soundscape:\nScandinavian kitchen ambience.\n\n"
                          "non_diegetic_music:\nLight pizzicato melody.")
-    int_prompts, int_lengths, int_count, _, _ = splitter.execute(
+    int_prompts, int_lengths, int_count, _, _, _ = splitter.execute(
         prompt=integrated_prompt,
         total_length=243,
         context_length=124,
@@ -847,7 +1058,7 @@ def test_minimax_h3_timeline_window_splitter_and_encoder_context_config():
     assert ",." not in int_prompts[-1]
 
     # Disabled context_config returns single unsplit window
-    dis_prompts, dis_lengths, dis_count, _, _ = splitter.execute(
+    dis_prompts, dis_lengths, dis_count, _, _, dis_ctx_cfg = splitter.execute(
         prompt=detailed_prompt,
         total_length=243,
         context_length=73,
@@ -859,7 +1070,47 @@ def test_minimax_h3_timeline_window_splitter_and_encoder_context_config():
             "context_overlap": 39
         },
     ).args
-    assert dis_count == 1 and dis_prompts == [detailed_prompt] and dis_lengths == [243]
+    assert dis_count == 1 and dis_prompts == [detailed_prompt] and dis_lengths == [243] and dis_ctx_cfg["enabled"] is False
+
+    # Straddling speech modes: split_by_words (default), majority_window, duplicate
+    straddle_prompt = ("Timeline:\n"
+                       "[00.00s-04.00s]:\n[VISUAL]: Opening beat.\n\n"
+                       "[04.00s-08.00s]:\n[VISUAL]: Dialogue beat.\n"
+                       "[SPEECH]: <Subject 1> (S1) <d>One two three four five six</d>\n\n"
+                       "[08.00s-10.00s]:\n[VISUAL]: Closing beat.")
+    split_def_prompts, _, _, _, _, split_def_cfg = splitter.execute(
+        prompt=straddle_prompt,
+        total_length=243,
+        context_length=124,
+        context_overlap=5,
+        mode="context_windows",
+    ).args
+    assert split_def_cfg["straddling_speech_mode"] == "split_by_words"
+    assert "[SPEECH]: <Subject 1> (S1) <d>" in split_def_prompts[0] and "[SPEECH]: <Subject 1> (S1) <d>" in split_def_prompts[1]
+    assert "One two three four five six" not in split_def_prompts[0] and "One two three four five six" not in split_def_prompts[1]
+
+    maj_prompts, _, _, _, _, maj_cfg = splitter.execute(
+        prompt=straddle_prompt,
+        total_length=243,
+        context_length=124,
+        context_overlap=5,
+        mode="context_windows",
+        straddling_speech_mode="majority_window",
+    ).args
+    assert maj_cfg["straddling_speech_mode"] == "majority_window"
+    assert "[SPEECH]:" not in maj_prompts[0]
+    assert "<d>One two three four five six</d>" in maj_prompts[1]
+
+    dup_prompts, _, _, _, _, dup_cfg = splitter.execute(
+        prompt=straddle_prompt,
+        total_length=243,
+        context_length=124,
+        context_overlap=5,
+        mode="context_windows",
+        straddling_speech_mode="duplicate",
+    ).args
+    assert dup_cfg["straddling_speech_mode"] == "duplicate"
+    assert "<d>One two three four five six</d>" in dup_prompts[0] and "<d>One two three four five six</d>" in dup_prompts[1]
 
     # Prose numeric ranges are not misparsed as timeline headers; dense short segments stay strictly increasing on rezero
     from utils_collection_h3_schema_test.helpers import minimax_h3_timeline_helpers as timeline_helpers
@@ -874,8 +1125,99 @@ def test_minimax_h3_timeline_window_splitter_and_encoder_context_config():
     dense_w0_segs = timeline_helpers.parse_h3_timeline_prompt(dense_prompts[0])["segments"]
     assert len(dense_w0_segs) >= 3 and all(seg["end_s"] > seg["start_s"] for seg in dense_w0_segs)
 
+    # Cross-window [SPEECH] straddling: even boundary split (0.84s vs 0.67s) partitions words without duplication or ellipses;
+    # tiny sliver (< 0.35s) omits [SPEECH] while keeping [VISUAL] and leaves full dialogue in the bulk window.
+    even_speech_prompt = ("Timeline:\n"
+                          "[00.00s-04.33s]:\n[VISUAL]: Marco sets the pan on the stove.\n\n"
+                          "[04.33s-05.84s]:\n[VISUAL]: Marco leans toward Biscotto.\n"
+                          "[SPEECH]: <Subject 1> (S1) <d>[English] Listen carefully, you cannot steal the fish right now!</d>\n\n"
+                          "[05.84s-08.70s]:\n[VISUAL]: Biscotto sits by the counter.")
+    even_prompts, _, even_count, _, _, _ = splitter.execute(
+        prompt=even_speech_prompt,
+        total_length=209,
+        context_length=124,
+        context_overlap=39,
+        mode="clip_continuation",
+        rezero_timestamps=True,
+    ).args
+    assert even_count == 2 and len(even_prompts) == 2
+    w0_speech = [ln for ln in even_prompts[0].splitlines() if ln.startswith("[SPEECH]:")]
+    w1_speech = [ln for ln in even_prompts[1].splitlines() if ln.startswith("[SPEECH]:")]
+    assert len(w0_speech) == 1 and len(w1_speech) == 1
+    assert "..." not in w0_speech[0] and "..." not in w1_speech[0]
+    w0_words = timeline_helpers._SPEECH_D_TAG_RE.match(w0_speech[0]).group(2).split()
+    w1_words = timeline_helpers._SPEECH_D_TAG_RE.match(w1_speech[0]).group(2).split()
+    assert w0_words and w1_words
+    assert w0_words + w1_words == ["Listen", "carefully,", "you", "cannot", "steal", "the", "fish", "right", "now!"]
+
+    sliver_speech_prompt = ("Timeline:\n"
+                            "[00.00s-04.90s]:\n[VISUAL]: Marco chops herbs.\n\n"
+                            "[04.90s-07.00s]:\n[VISUAL]: Biscotto leaps onto the counter.\n"
+                            "[SPEECH]: <Subject 1> (S1) <d>[English] Hey, get down from there!</d>\n\n"
+                            "[07.00s-08.70s]:\n[VISUAL]: Marco laughs.")
+    sliver_prompts, _, sliver_count, _, _, _ = splitter.execute(
+        prompt=sliver_speech_prompt,
+        total_length=209,
+        context_length=124,
+        context_overlap=39,
+        mode="clip_continuation",
+        rezero_timestamps=True,
+    ).args
+    assert sliver_count == 2 and len(sliver_prompts) == 2
+    assert "Biscotto leaps onto the counter." in sliver_prompts[0]
+    assert "[SPEECH]:" not in sliver_prompts[0]
+    assert "[SPEECH]: <Subject 1> (S1) <d>[English] Hey, get down from there!</d>" in sliver_prompts[1]
+
+    # Per-window (Sx) speaker renumbering: Window 2 renumbers (S2)->(S1) when (S1) is omitted,
+    # updates subject_definitions/retention_analysis, strips unreferenced (S1), and sorts compound (S2,S1)->(S1,S2)
+    multi_speaker_prompt = ("subject_definitions:\n"
+                            "<Subject 1> (S1): Marco, a chef.\n"
+                            "<Subject 2> (S2): Elena, a sous-chef.\n\n"
+                            "retention_analysis:\n"
+                            "Keep <Audio 1> for <Subject 2> (S2) and <Subject 1> (S1).\n\n"
+                            "Timeline:\n"
+                            "[00.00s-03.50s]:\n[VISUAL]: Marco preps herbs.\n"
+                            "[SPEECH]: <Subject 1> (S1) <d>[English] Pass the salt.</d>\n\n"
+                            "[05.50s-08.70s]:\n[VISUAL]: Elena plates the dish.\n"
+                            "[SPEECH]: <Subject 2> (S2) <d>[English] Order up!</d>")
+    ms_prompts, _, ms_count, _, _, _ = splitter.execute(
+        prompt=multi_speaker_prompt,
+        total_length=209,
+        context_length=124,
+        context_overlap=39,
+        mode="clip_continuation",
+        rezero_timestamps=True,
+    ).args
+    assert ms_count == 2 and len(ms_prompts) == 2
+    assert "[SPEECH]: <Subject 2> (S1) <d>[English] Order up!</d>" in ms_prompts[1]
+    assert "<Subject 2> (S1): Elena, a sous-chef." in ms_prompts[1]
+    assert "<Subject 1>: Marco, a chef." in ms_prompts[1]
+    assert "Keep <Audio 1> for <Subject 2> (S1) and <Subject 1>." in ms_prompts[1]
+    assert "(S2)" not in ms_prompts[1]
+
+    compound_speaker_prompt = ("Timeline:\n"
+                               "[00.00s-03.50s]:\n[VISUAL]: Marco waves.\n"
+                               "[SPEECH]: <Subject 1> (S1) <d>[English] Ready?</d>\n\n"
+                               "[05.50s-07.00s]:\n[VISUAL]: Elena nods.\n"
+                               "[SPEECH]: <Subject 2> (S2) <d>[English] Ready!</d>\n\n"
+                               "[07.00s-08.70s]:\n[VISUAL]: Both cheer.\n"
+                               "[SPEECH]: <Subject 1> (S1) <d>[English] Let us go!</d>\n"
+                               "[SPEECH]: <Subject 2>, <Subject 1> (S2,S1) <d>[English] Cheers!</d>")
+    cmp_prompts, _, cmp_count, _, _, _ = splitter.execute(
+        prompt=compound_speaker_prompt,
+        total_length=209,
+        context_length=124,
+        context_overlap=39,
+        mode="clip_continuation",
+        rezero_timestamps=True,
+    ).args
+    assert cmp_count == 2 and len(cmp_prompts) == 2
+    assert "[SPEECH]: <Subject 2> (S1) <d>[English] Ready!</d>" in cmp_prompts[1]
+    assert "[SPEECH]: <Subject 1> (S2) <d>[English] Let us go!</d>" in cmp_prompts[1]
+    assert "[SPEECH]: <Subject 2>, <Subject 1> (S1,S2) <d>[English] Cheers!</d>" in cmp_prompts[1]
+
     # Explicit tail_frames and trim_trailing_frames reconstruct exact segment windows even from plain ints
-    plain_prompts, plain_lengths, plain_count, plain_total, plain_preview = splitter.execute(
+    plain_prompts, plain_lengths, plain_count, plain_total, plain_preview, _ = splitter.execute(
         prompt=detailed_prompt,
         total_length=0,
         context_length=124,
@@ -893,11 +1235,13 @@ def test_minimax_h3_timeline_window_splitter_and_encoder_context_config():
 
     # Summary with [task tags] retains only the bracketed tag when prune_summary_prose=True, and keeps full prose when False
     tagged_prompt = detailed_prompt.replace("summary:\nA comedic kitchen argument.", "summary:\n[reference generation + audio reuse] Marco argues, then Biscotto jumps on the counter in the finale.")
-    pruned_prompts, _, _, _, _ = splitter.execute(prompt=tagged_prompt, context_length=124, context_overlap=39, prune_summary_prose=True).args
-    kept_prompts, _, _, _, _ = splitter.execute(prompt=tagged_prompt, context_length=124, context_overlap=39, prune_summary_prose=False).args
+    pruned_prompts, _, _, _, _, pruned_cfg = splitter.execute(prompt=tagged_prompt, context_length=124, context_overlap=39, prune_summary_prose=True, min_segment_overlap_seconds=0.0).args
+    kept_prompts, _, _, _, _, kept_cfg = splitter.execute(prompt=tagged_prompt, context_length=124, context_overlap=39, prune_summary_prose=False).args
     assert "[reference generation + audio reuse]" in pruned_prompts[0]
     assert "jumps on the counter in the finale" not in pruned_prompts[0]
     assert "jumps on the counter in the finale" in kept_prompts[0]
+    assert pruned_cfg["prune_summary_prose"] is True and pruned_cfg["min_segment_overlap_seconds"] == 0.0
+    assert kept_cfg["prune_summary_prose"] is False and kept_cfg["min_segment_overlap_seconds"] == 0.25
 
     # Single-wire context_config on encoder splits raw item["prompt"], isolates frame-0 continuation to window 0, and preserves V3 subclass outputs
     from utils_collection_h3_schema_test.helpers import encoder_helpers
@@ -925,8 +1269,8 @@ def test_minimax_h3_timeline_window_splitter_and_encoder_context_config():
         stage1 = {"clip": object(), "actual_prompt": f"frame-0 anchor: {detailed_prompt}", "prompt_length": len(detailed_prompt) + 16, "frame_count": 243, "continuation_frames": "tail", "continuation_picture": "pic"}
         combined = encoder_helpers._minimax_h3_stage3_clip(
             {
-                "prompt": detailed_prompt,
-                "context_config": ctx_cfg,
+                "prompt": tagged_prompt,
+                "context_config": pruned_cfg,
                 "continuation_media": "media"
             },
             stage1,
@@ -939,6 +1283,8 @@ def test_minimax_h3_timeline_window_splitter_and_encoder_context_config():
 
     assert len(combined) == 3 and len(encoded_items) == 3
     assert encoded_items[0][0] != encoded_items[2][0] and "Marco leans over the butcher block" not in encoded_items[2][0]
+    assert "[reference generation + audio reuse]" in encoded_items[0][0]
+    assert "jumps on the counter in the finale" not in encoded_items[0][0]
     assert encoded_items[0][2] == "tail" and encoded_items[0][3] == "pic" and encoded_items[0][4] == "media"
     assert encoded_items[1][2] is None and encoded_items[1][3] is None and encoded_items[1][4] is None
     assert encoded_items[2][2] is None and encoded_items[2][3] is None and encoded_items[2][4] is None
@@ -951,9 +1297,9 @@ def test_minimax_h3_timeline_window_splitter_and_encoder_context_config():
     s0, s1 = _SegLen(141), _SegLen(107)
     s0._uc_overlap_frames, s0._uc_padded_frames = 0, 0
     s1._uc_overlap_frames, s1._uc_padded_frames = 22, 15
-    seg_prompts, seg_lengths, seg_count, seg_total, _ = splitter.execute([detailed_prompt], segment_lengths=[[s0, s1]]).args
+    seg_prompts, seg_lengths, seg_count, seg_total, _, _ = splitter.execute([detailed_prompt], segment_lengths=[[s0, s1]]).args
     assert seg_lengths == [141, 107] and seg_count == 2 and seg_total == 226 and len(seg_prompts) == 2
-    strict_prompts, _, _, _, _ = splitter.execute([detailed_prompt], segment_lengths=[[s0, s1]], min_segment_overlap_seconds=0.0).args
+    strict_prompts, _, _, _, _, _ = splitter.execute([detailed_prompt], segment_lengths=[[s0, s1]], min_segment_overlap_seconds=0.0).args
     assert "Marco leans over the butcher block" not in strict_prompts[1]
-    sliver_prompts, _, _, _, _ = splitter.execute(["Timeline:\n[00.00s-05.75s]:\n[VISUAL]: Part A.\n\n[05.75s-09.50s]:\n[VISUAL]: Part B."], segment_lengths=[[141, 107]], min_segment_overlap_seconds=0.0).args
+    sliver_prompts, _, _, _, _, _ = splitter.execute(["Timeline:\n[00.00s-05.75s]:\n[VISUAL]: Part A.\n\n[05.75s-09.50s]:\n[VISUAL]: Part B."], segment_lengths=[[141, 107]], min_segment_overlap_seconds=0.0).args
     assert "Part B." in sliver_prompts[0]

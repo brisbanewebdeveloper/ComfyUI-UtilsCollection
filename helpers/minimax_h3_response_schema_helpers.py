@@ -20,6 +20,17 @@ _H3_NON_VERBAL_D_RE = re.compile(
     r"^(?:\[[^\]]+\]\s*)?[\(\[]?(?:sighing|sighs?|gasping|gasps?|panting|pants?|heavy\s+breathing|groaning|groans?|moaning|moans?|grunting|grunts?|laughing|laughter|chuckles?|giggling|giggles?|coughing|coughs?|sobbing|sobs?|crying|cries?|screaming|screams?|yawning|yawns?)(?:\s+[a-zA-Z]+)*[\)\]]?\.?$",
     re.IGNORECASE,
 )
+_H3_ANIMAL_SOUND_TOKEN = (r"(?:chirp(?:s|ing|ed)?|tweet(?:s|ing|ed)?|squawk(?:s|ing|ed)?|caw(?:s|ing|ed)?|hoot(?:s|ing|ed)?|coo(?:s|ing|ed)?|"
+                          r"cluck(?:s|ing|ed)?|quack(?:s|ing|ed)?|honk(?:s|ing|ed)?|meow(?:s|ing|ed)?|mew(?:s|ing|ed)?|purr(?:s|ing|ed)?|"
+                          r"hiss(?:es|ing|ed)?|bark(?:s|ing|ed)?|woof(?:s|ing|ed)?|arf(?:s)?|yap(?:s|ping|ped)?|yip(?:s|ping|ped)?|"
+                          r"growl(?:s|ing|ed)?|snarl(?:s|ing|ed)?|howl(?:s|ing|ed)?|whin(?:e|es|ing|ed)|whimper(?:s|ing|ed)?|yelp(?:s|ing|ed)?|"
+                          r"squeak(?:s|ing|ed)?|squeal(?:s|ing|ed)?|screech(?:es|ing|ed)?|chitter(?:s|ing|ed)?|roar(?:s|ing|ed)?|"
+                          r"bellow(?:s|ing|ed)?|moo(?:s|ing|ed)?|baa(?:s|ing|ed)?|bleat(?:s|ing|ed)?|neigh(?:s|ing|ed)?|"
+                          r"whinn(?:y|ies|ying|ied)|oink(?:s|ing|ed)?|ribbit(?:s|ing)?|croak(?:s|ing|ed)?|buzz(?:es|ing|ed)?)")
+_H3_ANIMAL_SOUND_D_RE = re.compile(
+    rf"^(?:\[[^\]]+\]\s*)?[\(\[]?(?:(?:bird|cat|kitten|dog|puppy|mouse|rat|rodent|animal|creature)\s+)?({_H3_ANIMAL_SOUND_TOKEN})(?:[\s,!\.\?\-~]+{_H3_ANIMAL_SOUND_TOKEN})*[\s!\.\?]*[\)\]]?[\s!\.\?]*$",
+    re.IGNORECASE,
+)
 _H3_MEDIA_TAG_RE = re.compile(r"<(Picture|Video|Audio)\s+(\d+)>")
 _H3_MEDIA_RANGE_RE = re.compile(r"<(Picture|Video|Audio)\s+\d+>\s*(?:-|to|through|\u2013|\u2014)\s*<\1\s+\d+>", re.IGNORECASE)
 _H3_SPEAKER_GROUP_RE = re.compile(r"\(?(S[1-9][0-9]*(?:,\s*S[1-9][0-9]*)*)\)?")
@@ -175,7 +186,7 @@ MINIMAX_H3_PRESET_SPECS: dict[str, dict[str, Any]] = {
         ret_mode="runtime_conditional",
         ret_tags=("Subject", "Picture", "Video", "Audio"),
         summary_task_mode="dynamic_default_ref",
-        summary_edit_opener="none",
+        summary_edit_opener="video_n",
         alias_policy="strict_ext",
         partition_mode="any2va_dual_role",
         video_scope="user_named_only",
@@ -192,7 +203,7 @@ MINIMAX_H3_PRESET_SPECS: dict[str, dict[str, Any]] = {
         ret_mode="runtime_conditional",
         ret_tags=("Subject", "Picture", "Video", "Audio"),
         summary_task_mode="dynamic_default_ref",
-        summary_edit_opener="none",
+        summary_edit_opener="video_n",
         alias_policy="strict_ext",
         partition_mode="any2va_storyboard",
         video_scope="user_named_only",
@@ -200,6 +211,7 @@ MINIMAX_H3_PRESET_SPECS: dict[str, dict[str, Any]] = {
         storyboard_ban=True,
         in_place_replacement=True,
         allow_audio_ref_sx=True,
+        dual_role_pic1=True,
     ),
     "video_timeline_minimax_h3_ref2va_attr_transfer_no_audio": _spec(
         envelope="reference_6",
@@ -258,6 +270,7 @@ MINIMAX_H3_PRESET_SPECS: dict[str, dict[str, Any]] = {
         partition_mode="flat_comfyui",
         video_scope="all",
         audio_policy="flexible",
+        allow_audio_ref_sx=True,
     ),
     "video_timeline_minimax_h3_ref2va_general": _spec(
         envelope="reference_6",
@@ -272,6 +285,7 @@ MINIMAX_H3_PRESET_SPECS: dict[str, dict[str, Any]] = {
         partition_mode="flat_comfyui",
         video_scope="all",
         audio_policy="flexible",
+        allow_audio_ref_sx=True,
     ),
     "video_timeline_minimax_h3_reference_system_instruction_debug": _spec(
         envelope="reference_6",
@@ -374,6 +388,7 @@ MINIMAX_H3_PRESET_SPECS: dict[str, dict[str, Any]] = {
         partition_mode="positional_continuous",
         video_scope="retention_only",
         audio_policy="flexible",
+        allow_audio_ref_sx=True,
         separate_audio1_override=True,
     ),
 }
@@ -632,8 +647,9 @@ def resolve_minimax_h3_preset_settings(
     if retention_schema_mode == "require" and "Video" in allowed_def_tags and video_scope != "retention_only" and (partition == "attr_transfer" or (isinstance(eff_vids, int) and eff_vids > 0)):
         required_standalone_videos = 1
     required_standalone_audios = 0
-    if retention_schema_mode == "require" and "Audio" in allowed_def_tags and eff_audio_mode in ("audio_reuse", "audio_reference") and (eff_auds is None or eff_auds > 0):
-        required_standalone_audios = 1
+    if retention_schema_mode == "require" and "Audio" in allowed_def_tags and eff_audio_mode != "none":
+        if eff_audio_mode in ("audio_reuse", "audio_reference") or (eff_pics == 0 and eff_vids == 0 and isinstance(eff_auds, int) and eff_auds > 0):
+            required_standalone_audios = 1
 
     resolved = dict(spec)
     resolved.update({
@@ -746,7 +762,7 @@ def build_minimax_h3_response_schema(
             },
             "description": {
                 "type": "string",
-                "description": "Exhaustive static visual description of this subject (person, character, creature, object, prop, or environment/scene; no timeline actions or motion; do not append 'referenced from <Picture/Video N>' or 'from <Picture/Video N>' inside description; use provenance_mode and provenance_pictures/provenance_videos instead)."
+                "description": "Exhaustive static visual description of this final target subject (person, character, creature, object, prop, or environment/scene) using only its own concrete visible traits. Never narrate timeline actions, motion, or replacement/editing relationships (never write 'replaces ...' or '<Video N> motion' here), never describe or define a replaced <Video N> subject, and do not append 'referenced from <Picture/Video N>' inside description (use provenance_mode and provenance_pictures/provenance_videos instead)."
             },
         }
         allow_pic_prov = resolved["retention_schema_mode"] != "omit" and resolved["has_pics"]
@@ -764,7 +780,7 @@ def build_minimax_h3_response_schema(
                         "type": "integer",
                         "minimum": 1
                     },
-                    "description": "Ordered <Picture N> IDs supplying visual appearance for this subject (supports single or multi-picture turnaround such as [1, 2]; leave empty when not sourced from pictures).",
+                    "description": "Ordered <Picture N> IDs supplying visual identity and appearance for this subject, including replacement subjects transferred onto <Video N> and multi-picture turnarounds such as [1, 2]. Leave empty when not sourced from pictures.",
                 }
             if allow_vid_prov:
                 subj_props["provenance_videos"] = {
@@ -773,11 +789,11 @@ def build_minimax_h3_response_schema(
                         "type": "integer",
                         "minimum": 1
                     },
-                    "description": "Ordered <Video N> IDs supplying visual identity for non-replaced subjects kept from a source video (e.g. [1] for <Video 1>; leave empty when not sourced from videos).",
+                    "description": "Ordered <Video N> IDs supplying visual identity ONLY for non-replaced subjects kept from a source video, such as [1] for a kept <Video 1> bystander or partner. MUST be empty [] on any <Picture N>-sourced replacement subject.",
                 }
         root_props["subjects"] = {
             "type": "array",
-            "description": "Static reusable '<Subject N>' definitions (characters, creatures, objects, props, or environments/scenes; any entity assigned a <Subject N> label, including user-requested scene/environment subjects).",
+            "description": "Static reusable '<Subject N>' definitions (characters, creatures, objects, props, or environments/scenes, covering any entity assigned a <Subject N> label including user-requested scene/environment subjects).",
             "items": {
                 "type": "object",
                 "properties": subj_props,
@@ -797,14 +813,14 @@ def build_minimax_h3_response_schema(
             req_video_count = int(resolved.get("required_standalone_videos") or 0)
             req_audio_count = int(resolved.get("required_standalone_audios") or 0)
             req_standalone_total = req_video_count + req_audio_count
-            standalone_desc = "Standalone media role declarations in subject_definitions (e.g. first/final frame anchor '<Picture 1>', '<Video 1>' editing source, or '<Audio N>' soundtrack/timbre). Omit pure subject-only pictures unless also acting as a concrete frame anchor."
+            standalone_desc = "Standalone media role declarations in subject_definitions: include '<Video N>' whenever <Video N> is used downstream (declaring its editing source, motion/camera-only reference, or continuation source role), '<Audio N>' whenever <Audio N> is used downstream (copied soundtrack or vocal-timbre/style reference), and '<Picture N>' ONLY when acting as a concrete edit target or first/final/keyframe frame anchor. Never add a standalone Picture entry for pure subject-only pictures."
             if req_standalone_total > 0:
                 req_parts: list[str] = []
                 if req_video_count > 0:
                     req_parts.append("a Video entry (media_type='Video', id=1) declaring '<Video 1>' as the source video")
                 if req_audio_count > 0:
                     if resolved["audio_mode"] == "audio_reference":
-                        req_parts.append("an Audio entry (media_type='Audio', id=1) declaring '<Audio 1>' as the vocal-timbre/audio-reference track (e.g. 'the vocal-timbre reference providing pitch, tone, and delivery style for <Subject 1> (S1).')")
+                        req_parts.append("an Audio entry (media_type='Audio', id=1) declaring '<Audio 1>' as the vocal-timbre/audio-reference track reusing the target speaker's chronological timeline (Sx) ID (e.g. 'the vocal-timbre reference providing pitch, tone, and delivery style for <Subject 2> (S1).' when <Subject 2> speaks first)")
                     else:
                         req_parts.append("an Audio entry (media_type='Audio', id=1) declaring '<Audio 1>' as the reused soundtrack track")
                 standalone_desc = f"REQUIRED: Standalone media role declarations in subject_definitions. MUST include {' AND '.join(req_parts)}, plus any frame anchors."
@@ -826,7 +842,7 @@ def build_minimax_h3_response_schema(
                         },
                         "declaration": {
                             "type": "string",
-                            "description": "Role declaration text following the tag (e.g. 'the fixed first frame anchor at 00.00s.' or 'the vocal-timbre reference providing pitch, tone, and delivery style for <Subject 1> (S1).')."
+                            "description": "Role declaration text following the tag (e.g. 'the fixed first frame anchor at 00.00s.' or, for vocal-timbre audio references, reusing the target speaker's chronological timeline (Sx) ID such as 'the vocal-timbre reference providing pitch, tone, and delivery style for <Subject 2> (S1).' when <Subject 2> speaks first)."
                         },
                     },
                     "required": ["media_type", "id", "declaration"],
@@ -846,15 +862,15 @@ def build_minimax_h3_response_schema(
             if resolved["required_task_types"]:
                 task_desc = f"Ordered task tags. Must include {resolved['required_task_types']} (place 'video editing' first when combined)."
             elif resolved["envelope"] == "any2va_5_or_6":
-                task_desc = "Ordered task tags (default ['reference generation']; add 'keyframe completion', 'audio reuse', 'audio reference', 'video editing', or 'video continuation' only when user request activates them)."
+                task_desc = "Ordered task tags. Default to ['reference generation'] for VLM-only visual seeds or storyboards, free <Picture N> subject/scene/style references, or motion/camera-only <Video N> references (UC-7). Use ['video editing', 'reference generation'] (placing 'video editing' FIRST, or ['video editing'] when no <Picture N> is used) whenever replacing a subject or editing content in a downstream <Video N>. Use ['keyframe completion'] or ['keyframe completion', 'reference generation'] only when <Picture N> locks a concrete first or final frame. Add 'video continuation' when extending past <Video N>. Add 'audio reuse' for a copied track or 'audio reference' for timbre/style guidance when <Audio N> is active."
             sum_props["task_types"] = {"type": "array", "description": task_desc, "items": {"type": "string", "enum": resolved["allowed_task_types"]}}
             sum_req.insert(0, "task_types")
 
         cap_desc = "Complete premise, main final subjects, and governing visual style without retelling timeline beats."
         if resolved["summary_edit_opener"] == "video_1":
             cap_desc = "Must open with 'The target video is an edited version of <Video 1>...' followed by concrete target actions, setting, and visual style."
-        elif resolved["summary_edit_opener"] == "video_n":
-            cap_desc = "When direct <Video N> editing applies, open with 'The target video is an edited version of <Video N>.' followed by overall premise and governing visual style."
+        elif resolved["summary_edit_opener"] == "video_n" and resolved["has_vids"]:
+            cap_desc = "Complete timeless premise, main final <Subject N> entities, setting, and governing visual style without retelling timeline beats or pronouns. When 'video editing' is in task_types (replacing a subject or editing <Video N>), MUST open with 'The target video is an edited version of <Video 1> where...' (or <Video N>) stating the completed target edit. Otherwise do not cite media tags in summary.caption."
         sum_props["caption"] = {"type": "string", "description": cap_desc}
         root_props["summary"] = {"type": "object", "description": "Global target-video summary.", "properties": sum_props, "required": sum_req}
         root_req.append("summary")
@@ -916,11 +932,11 @@ def build_minimax_h3_response_schema(
                     "marker": {
                         "type": "string",
                         "enum": allowed_markers,
-                        "description": "Visual targets use fully_preserved/partially_preserved/attribute_transfer/weak_reference; Audio targets use fully_copy/partially_copy/reference/weak_reference."
+                        "description": "Visual targets use fully_preserved/partially_preserved/attribute_transfer/weak_reference, and Audio targets use fully_copy/partially_copy/reference/weak_reference. Mutual-exclusion rules: when editing or replacing a subject in <Video N> ('video editing'), mark the <Picture N>-sourced replacement <Subject N> as 'attribute_transfer' and mark <Video N> as 'partially_preserved' (NEVER mark an edited <Video N> as 'fully_preserved'). When <Video N> supplies ONLY motion, camera, or choreography with zero retained source scene pixels, mark <Video N> as 'attribute_transfer' (naming the receiving <Subject N>) or 'weak_reference' (NEVER 'partially_preserved' or 'fully_preserved'). Mark <Video N> as 'fully_preserved' ONLY for unaltered video continuation."
                     },
                     "descriptor": {
                         "type": "string",
-                        "description": "Concise nonempty operational summary of retained, transferred, copied, or referenced traits (always cite media tags with angle brackets like <Picture N>, <Video N>, <Audio N>, never bare 'Picture N'). For <Video N> edits/continuations, state that the environment, lighting, and atmosphere persist across the full target duration (not only until the input video ends); for <Subject N> from <Picture N>, note subject appearance/wardrobe transfer only without importing <Picture N>'s background."
+                        "description": "Concise nonempty positive operational summary of retained, transferred, copied, or referenced traits. Always wrap media and subject tags in angle brackets like <Subject N>, <Picture N>, <Video N>, and <Audio N>, write strictly in positive terms, and avoid 'without ...' negative caveats. For <Video N> edits or continuations, state that retained environment, lighting, camera, and choreography persist across the full target duration. For <Subject N> marked attribute_transfer (already defined from <Picture N> in subject_definitions), state positively that <Subject N>'s referenced identity, facial/body traits, and wardrobe are transferred to replace the uniquely identifiable target subject in <Video N> (naming its distinguishing visual traits, role, and spatial position from <Video N>)."
                     },
                 },
                 "required": ["target_type", "target_id", "marker", "descriptor"],
@@ -930,11 +946,12 @@ def build_minimax_h3_response_schema(
             root_req.append("retention_analysis")
 
     # 4. timeline (always required; supports optional hard cuts, multi-line speech, sounds, music).
-    speaker_desc = "Speaker tag: '<Subject N> (Sx)', compound '<Subject N> (S1,S2)', descriptive 'voice_desc (Sx)', or '<Audio N>' only when a reused soundtrack has explicit spoken/sung vocals."
+    sx_order_clause = " Assign (S1), (S2), ... strictly in chronological order of first vocal event across timeline[*].speech_lines, independent of <Subject N> visual numbering (never match x to N arbitrarily. Write '<Subject 2> (S1)' if <Subject 2> vocalizes before <Subject 1>, keep each speaker's (Sx) stable across shots, and assign no (Sx) to silent subjects)."
+    speaker_desc = "Speaker tag: '<Subject N> (Sx)', compound '<Subject N> (S1,S2)', descriptive 'voice_desc (Sx)', or '<Audio N>' only when a reused soundtrack has explicit spoken/sung vocals." + sx_order_clause
     if resolved["alias_policy"] == "relaxed":
-        speaker_desc = "Speaker tag such as '(S1)' or '<Subject 1> (S1)'."
+        speaker_desc = "Speaker tag such as '(S1)' or '<Subject 2> (S1)'." + sx_order_clause
     elif resolved["single_subject_per_speech"]:
-        speaker_desc = "Single speaking subject notation '<Subject N> (Sx)' (do not combine multiple <Subject N> per line)."
+        speaker_desc = "Single speaking subject notation '<Subject N> (Sx)' (do not combine multiple <Subject N> per line)." + sx_order_clause
 
     speech_item_props: dict[str, Any] = {
         "speaker_alias": {
@@ -951,7 +968,7 @@ def build_minimax_h3_response_schema(
         },
         "spoken_content": {
             "type": "string",
-            "description": "Exact verbatim spoken words or character-sung lyrics only (never put music descriptions, non-verbal actions, or silence placeholders here)."
+            "description": "Exact verbatim intelligible human-language spoken words or character-sung lyrics only (never put animal vocalizations or phonetic animal onomatopoeia like 'chirp', 'meow', 'squeak', 'bark', 'purr', or 'roar', music descriptions, non-verbal sounds, or silence placeholders here). Total syllable count in this interval MUST fit `(end - prev_end) * SPS` (`4.0-4.5` SPS default baseline including pauses, `<= 5.5` SPS unless high-arousal or rapid delivery is explicitly required. Never cram 8+ syllables into 1 second)."
         },
         "post_dialogue_note": {
             "type": "string",
@@ -977,7 +994,7 @@ def build_minimax_h3_response_schema(
     if resolved["visual_sentence_array_mode"]:
         visual_schema: dict[str, Any] = {
             "type": "array",
-            "description": "Ordered list of chronological visual sentences for this segment (one complete descriptive sentence per entry) following the active preset's density, aliasing, and framing-persistence rules. Explicitly cover subject actions, limb trajectories, active view movement (describe actual observed view movement whenever the view moves, using the matching directional motion term anchored to scene content without writing the words 'camera' or 'shot' in continuous non-cut segments; do not invent movement when the view is static), AND the surrounding environment, background terrain/architecture, atmosphere, and lighting across the segment, especially across hard cuts and continuation segments after an input <Video N> ends.",
+            "description": "Ordered list of chronological visual sentences for this segment (one complete descriptive sentence per entry) following the active preset's density, aliasing, and framing-persistence rules. Explicitly cover subject actions, limb trajectories, active view movement (describe actual observed view movement whenever the view moves using only the matching allowed directional motion term without writing the words 'camera' or 'shot' in continuous non-cut segments. State only the active directional motion itself. Never state a destination angle, end framing, or reveal target, and never invent movement when the view is static), AND the surrounding environment, background terrain/architecture, atmosphere, and lighting across the segment, especially across hard cuts and continuation segments after an input <Video N> ends. Anchor each <Subject N>'s distinctive visual traits, hair, garment structure, materials, and colors from its defining <Picture N> on first appearance and actively animate those exact traits across motion and after every [Shot N] cut (zero reversion to any replaced <Video N> subject, zero pronouns or 'both', and strictly positive phrasing).",
             "items": {
                 "type": "string",
                 "description": "One complete chronological visual sentence for this segment ending with punctuation (no '[VISUAL]:' or '[Shot N]' wrappers)."
@@ -988,14 +1005,14 @@ def build_minimax_h3_response_schema(
         if resolved["max_sentences_per_segment"] > 0:
             visual_schema["maxItems"] = int(resolved["max_sentences_per_segment"])
     else:
-        visual_schema = {"type": "string", "description": "Full multi-sentence chronological visual prose following the active preset's density, aliasing, and framing-persistence rules (never compress into a terse summary). Explicitly describe subject actions, limb trajectories, active view movement (describe actual observed view movement whenever the view moves, using the matching directional motion term anchored to scene content without writing the words 'camera' or 'shot' in continuous non-cut segments; do not invent movement when the view is static), AND the surrounding environment, background terrain/architecture, atmosphere, and lighting in EVERY segment, especially across hard cuts and continuation segments after an input <Video N> ends."}
+        visual_schema = {"type": "string", "description": "Full multi-sentence chronological visual prose following the active preset's density, aliasing, and framing-persistence rules (never compress into a terse summary). Explicitly describe subject actions, limb trajectories, active view movement (describe actual observed view movement whenever the view moves using only the matching allowed directional motion term without writing the words 'camera' or 'shot' in continuous non-cut segments. State only the active directional motion itself. Never state a destination angle, end framing, or reveal target, and never invent movement when the view is static), AND the surrounding environment, background terrain/architecture, atmosphere, and lighting in EVERY segment, especially across hard cuts and continuation segments after an input <Video N> ends. Anchor each <Subject N>'s distinctive visual traits, hair, garment structure, materials, and colors from its defining <Picture N> on first appearance and actively animate those exact traits across motion and after every [Shot N] cut (zero reversion to any replaced <Video N> subject, zero pronouns or 'both', and strictly positive phrasing)."}
 
     seg_music_desc = ("Omit in no-audio transfer mode unless in-frame music is explicitly requested." if resolved["music_na_required"] else "Audible music cue in this interval (compiles to '[MUSIC]: ...' in the timeline). Populate on every segment where music, a song, or musical accompaniment is audible or requested. audio_channels.non_diegetic_music at the end of the prompt never replaces timeline[*].music, and speech_lines for singing never replaces it either. State the music directly without 'diegetic'/'non-diegetic' labels, and name '<Subject N>' only when physically playing. Omit when no music plays.")
     seg_props.update({
         "visual": visual_schema,
         "speech_lines": {
             "type": "array",
-            "description": "Optional spoken dialogue or character-sung verbatim lyric lines spoken in this interval (no artificial leading/trailing '...' ellipses, and never repeat dialogue across segments). Keep accompanying music in timeline[*].music rather than omitting music. Omit or leave empty when silent.",
+            "description": "Optional intelligible human-language spoken dialogue or character-sung verbatim lyric lines in this interval (never put animal sounds or animal onomatopoeia like 'chirp', 'meow', 'squeak', or 'bark' here. Route all non-speaking animal vocalizations to sounds). Total syllable count in this interval MUST fit `(end - prev_end) * SPS` (`4.0-4.5` SPS default baseline including pauses, `<= 5.5` SPS unless high-arousal or rapid delivery is explicitly required. Never cram 8+ syllables into 1 second). Keep a short line intact in one segment. When speech spans multiple segments, put only the words spoken in this interval without artificial '...' ellipses and never repeat lines across segments. Omit or leave empty when silent.",
             "items": {
                 "type": "object",
                 "properties": speech_item_props,
@@ -1004,7 +1021,7 @@ def build_minimax_h3_response_schema(
         },
         "sounds": {
             "type": "string",
-            "description": "Optional discrete noticeable in-frame physical impact, collision, or acute action sound (no continuous room tone or music). Omit when none."
+            "description": "Optional discrete noticeable in-frame physical impact, collision, animal/creature vocalization (chirps, meows, squeaks, barks, purrs, growls, roars), non-verbal burst, or acute action sound (no continuous room tone or music). Omit when none."
         },
         "music": {
             "type": "string",
@@ -1023,7 +1040,7 @@ def build_minimax_h3_response_schema(
     root_req.append("timeline")
 
     # 5. audio_channels (strictly overall_soundscape + non_diegetic_music; zero invented acoustic sub-objects).
-    soundscape_desc = "Continuous English paragraph summarizing ambient room tone, environmental sound, physical action sounds, and nonverbal human sounds. Never include '<d>' tags. Use 'N/A' only on explicit silence."
+    soundscape_desc = "Continuous English paragraph summarizing ambient room tone, environmental sound, physical action sounds, and nonverbal human or animal/creature sounds. Never include '<d>' tags. Use 'N/A' only on explicit silence."
     music_desc = "Closing summary of background score instrumentation, tempo, rhythm, and dynamics, or 'N/A' strictly when no background music exists. Does not replace per-segment timeline[*].music."
     if resolved["audio_mode"] == "audio_reuse":
         soundscape_desc = "Begin with '<Audio 1>' summarizing synchronized ambient room acoustics and physical action sounds across the duration."
@@ -1053,7 +1070,7 @@ def build_minimax_h3_response_schema(
     return {"type": "object", "description": f"Structured MiniMax H3 response schema for preset '{resolved['base_preset']}' ({resolved['envelope']}).", "properties": root_props, "required": root_req}
 
 
-def _build_minified_h3_skeleton(schema: dict[str, Any]) -> str:
+def _build_minified_h3_skeleton(schema: dict[str, Any], resolved_config: dict[str, Any] | None = None) -> str:
     props = schema.get("properties", {})
     req = set(schema.get("required", []))
     skeleton: dict[str, Any] = {}
@@ -1074,7 +1091,19 @@ def _build_minified_h3_skeleton(schema: dict[str, Any]) -> str:
         sum_ex: dict[str, Any] = {}
         if "task_types" in props["summary"]["properties"]:
             t_enum = props["summary"]["properties"]["task_types"]["items"]["enum"]
-            sum_ex["task_types"] = [t_enum[0]]
+            cfg = resolved_config or {}
+            vids = cfg.get("declared_downstream_videos")
+            pics = cfg.get("declared_downstream_pictures")
+            if cfg.get("fl2va"):
+                sum_ex["task_types"] = ["keyframe completion"]
+            elif isinstance(vids, int) and vids > 0 and "video editing" in t_enum and "reference generation" in t_enum and pics != 0:
+                sum_ex["task_types"] = ["video editing", "reference generation"]
+            elif isinstance(vids, int) and vids > 0 and "video editing" in t_enum:
+                sum_ex["task_types"] = ["video editing"]
+            elif "reference generation" in t_enum:
+                sum_ex["task_types"] = ["reference generation"]
+            else:
+                sum_ex["task_types"] = [t_enum[0]]
         sum_ex["caption"] = "..."
         skeleton["summary"] = sum_ex
     if "retention_analysis" in props:
@@ -1096,7 +1125,7 @@ def _build_minified_h3_skeleton(schema: dict[str, Any]) -> str:
 
 def project_h3_instruction_for_json_schema(assembled_instruction: str, response_schema: dict[str, Any], resolved_config: dict[str, Any], query_block: str = "") -> str:
     """Place the JSON schema contract after the base preset (and before query_block) with footer guardrails after query_block, keeping Principle 1 at top and jailbreak outermost."""
-    skeleton = _build_minified_h3_skeleton(response_schema)
+    skeleton = _build_minified_h3_skeleton(response_schema, resolved_config)
     props = response_schema.get("properties", {})
     active_keys = list(props.keys())
     required_keys = list(response_schema.get("required", []))
@@ -1157,7 +1186,10 @@ def project_h3_instruction_for_json_schema(assembled_instruction: str, response_
     ]
     if seg_count_note:
         top_header_lines.append(seg_count_note)
-    top_header_lines.append("Do NOT output raw plain-text section headers (`subject_definitions:`, `summary:`, `retention_analysis:`, `detailed_description:`, `integrated_multimodal_description:`, `Timeline:`, `[VISUAL]:`, `[SPEECH]:`, `[SOUNDS]:`, `[MUSIC]:`) or markdown code fences outside JSON; the downstream compiler renders those exact MiniMax H3 tags deterministically from the JSON fields. Whenever the preset, `system_query`, `user_query`, or user prompt requests `[SPEECH]`, `[SOUNDS]`, or `[MUSIC]` in the timeline, populate `timeline[*].speech_lines`, `timeline[*].sounds`, or `timeline[*].music` on the active segments so those tags render.")
+    animal_routing_note = " Natural animal vocalizations and phonetic animal onomatopoeia ('chirp', 'meow', 'squeak', 'bark', 'purr', 'roar') are never dialogue. Route them strictly to `timeline[*].sounds` or `audio_channels.overall_soundscape`, never `speech_lines` (unless an anthropomorphic character speaks actual human-language words)."
+    dialogue_pacing_note = " Pace every `timeline[*].speech_lines` entry strictly to its segment duration `(end_seconds - start_seconds)` under `## Dialogue Pacing Constraints` (default baseline `4.0-4.5` syllables per second [SPS] including pauses, never exceeding `5.5` SPS unless high-arousal or rapid speech such as explosive anger, panic, heated debate, or commentary is explicitly required. Never cram 8+ syllables or a full multi-clause sentence into a 1.0s segment; split across adjacent segments or trim wording to fit `duration_seconds * SPS`)."
+    speaker_order_note = " Number speaker IDs `(S1)`, `(S2)`, ... strictly in chronological order of first vocal event across `timeline[*].speech_lines`, completely independent of `<Subject N>` visual numbering (never copy `N` into `Sx` arbitrarily. If `<Subject 2>` speaks first, use `'<Subject 2> (S1)'` and later `'<Subject 1> (S2)'`; silent subjects receive no `(Sx)`)."
+    top_header_lines.append("Do NOT output raw plain-text section headers (`subject_definitions:`, `summary:`, `retention_analysis:`, `detailed_description:`, `integrated_multimodal_description:`, `Timeline:`, `[VISUAL]:`, `[SPEECH]:`, `[SOUNDS]:`, `[MUSIC]:`) or markdown code fences outside JSON; the downstream compiler renders those exact MiniMax H3 tags deterministically from the JSON fields. Whenever the preset, `system_query`, `user_query`, or user prompt calls for `[SOUNDS]` or `[MUSIC]` in the timeline, populate `timeline[*].sounds` or `timeline[*].music` on the active segments so those tags render; populate `timeline[*].speech_lines` ONLY when spoken dialogue or character singing actually exists in the source media or is explicitly requested in `user_query` / the user prompt (never emit unrequested dialogue merely because the preset or `system_query` defines `[SPEECH]` formatting rules, and omit `speech_lines` completely when silent)." + animal_routing_note + dialogue_pacing_note + speaker_order_note)
     top_header = "\n".join(top_header_lines)
 
     mapping_lines = [
@@ -1194,23 +1226,25 @@ def project_h3_instruction_for_json_schema(assembled_instruction: str, response_
     if "summary" in active_keys:
         if "task_types" in props["summary"]["properties"]:
             tt_enum = props["summary"]["properties"]["task_types"]["items"]["enum"]
-            mapping_lines.append(f"  - `summary:` -> `summary.task_types` (subset of {json.dumps(tt_enum)}; put `'video editing'` first when present) + `summary.caption` (prose only, without repeating `[...]` brackets).")
+            mapping_lines.append(f"  - `summary:` -> `summary.task_types` (subset of {json.dumps(tt_enum)}, putting `'video editing'` first when present) + `summary.caption` (prose only, without repeating `[...]` brackets).")
         else:
-            mapping_lines.append("  - `summary:` -> `summary.caption` (prose only; no task-type brackets).")
+            mapping_lines.append("  - `summary:` -> `summary.caption` (prose only, no task-type brackets).")
     if "retention_analysis" in active_keys:
         ret_props = props["retention_analysis"]["items"]["properties"]
         rt_enum = ret_props["target_type"]["enum"]
         rm_enum = ret_props["marker"]["enum"]
         if resolved_config["retention_schema_mode"] == "optional":
-            mapping_lines.append(f"  - `retention_analysis:` (CONDITIONAL) -> leave `retention_analysis` and `standalone_media` empty (`[]`) unless the user request explicitly names downstream media tags or Variants; when active, each item uses `{{\"target_type\":{json.dumps(rt_enum)},\"target_id\":int,\"marker\":{json.dumps(rm_enum)},\"descriptor\":str}}`.")
+            mapping_lines.append(f"  - `retention_analysis:` (CONDITIONAL) -> leave `retention_analysis` and `standalone_media` empty (`[]`) unless the user request explicitly names downstream media tags or Variants. When active, each item uses `{{\"target_type\":{json.dumps(rt_enum)},\"target_id\":int,\"marker\":{json.dumps(rm_enum)},\"descriptor\":str}}`.")
         else:
             mapping_lines.append(f"  - `retention_analysis:` -> `retention_analysis` items: `{{\"target_type\":{json.dumps(rt_enum)},\"target_id\":int,\"marker\":{json.dumps(rm_enum)},\"descriptor\":str}}`.")
+        if "attribute_transfer" in rm_enum:
+            mapping_lines.append("  - `attribute_transfer` target binding: for every `<Subject N>: attribute_transfer` entry (already defined from `<Picture N>` in `subjects`), `descriptor` MUST refer to `<Subject N>` and uniquely identify the target subject in `<Video N>` being replaced (stating its distinguishing visual traits, role, and spatial position from `<Video N>`), while keeping superseded target-subject traits out of `subjects`, `summary`, and `timeline`.")
     seg_schema_props = props["timeline"]["items"]["properties"]
     visual_is_array = seg_schema_props["visual"].get("type") == "array"
     has_shot_fields = "shot_number" in seg_schema_props
     shot_mapping = "\"is_hard_cut\":bool(opt),\"shot_number\":int(opt)," if has_shot_fields else ""
     visual_mapping = "\"visual\":[str]" if visual_is_array else "\"visual\":str"
-    timeline_channels_note = ("  - Timeline `[SOUNDS]` / `[SPEECH]` requests: honor preset, `system_query`, `user_query`, and user prompt requests by populating `timeline[*].sounds` and `timeline[*].speech_lines` on active segments." if resolved_config.get("music_na_required") else "  - Timeline `[MUSIC]` / `[SOUNDS]` / `[SPEECH]` requests: honor preset, `system_query`, `user_query`, and user prompt requests by populating `timeline[*].music`, `timeline[*].sounds`, and `timeline[*].speech_lines` on active segments. Neither `audio_channels.non_diegetic_music` nor `speech_lines` replaces `timeline[*].music` when music or song accompaniment is active.")
+    timeline_channels_note = (("  - Timeline `[SOUNDS]` & conditional `[SPEECH]`: honor preset, `system_query`, `user_query`, and user prompt cues for `timeline[*].sounds` on active segments, and populate `timeline[*].speech_lines` ONLY when spoken dialogue or character singing actually exists in the source media or is explicitly requested in `user_query` / the user prompt (otherwise omit `speech_lines`)." if resolved_config.get("music_na_required") else "  - Timeline `[MUSIC]` / `[SOUNDS]` & conditional `[SPEECH]`: honor preset, `system_query`, `user_query`, and user prompt cues for `timeline[*].music` and `timeline[*].sounds` on active segments, and populate `timeline[*].speech_lines` ONLY when spoken dialogue or character singing actually exists in the source media or is explicitly requested in `user_query` / the user prompt (otherwise omit `speech_lines`). Neither `audio_channels.non_diegetic_music` nor `speech_lines` replaces `timeline[*].music` when music or song accompaniment is active.") + animal_routing_note + dialogue_pacing_note + speaker_order_note)
     mapping_lines.extend([
         f"  - `Timeline:` -> `timeline` items: `{{\"start_seconds\":num,\"end_seconds\":num,{shot_mapping}{visual_mapping},\"speech_lines\":[{{\"speaker_alias\":str,\"delivery_before\":str(opt),\"language\":str,\"spoken_content\":str,\"post_dialogue_note\":str(opt)}}](opt),\"sounds\":str(opt),\"music\":str(opt)}}` (omit `[VISUAL]:`/`[Shot N]`/`[SPEECH]:`/`<d>...</d>`/`[SOUNDS]:`/`[MUSIC]:` wrappers inside string values).",
         timeline_channels_note,
@@ -1231,12 +1265,12 @@ def project_h3_instruction_for_json_schema(assembled_instruction: str, response_
         mapping_lines.append(seg_count_note)
     detected_cuts = resolved_config.get("detected_scene_cuts")
     if detected_cuts == []:
-        mapping_lines.append("- Continuous single-shot clip: zero scene cuts were detected in this clip (`[Shot 1]` only across all segments; do not invent hard cuts or `[Shot 2+]` tags). When the view moves, describe the actual observed directional movement anchored to scene content directly in `timeline[*].visual` without writing the words 'camera' or 'shot' (do not invent movement when the view is static).")
+        mapping_lines.append("- Continuous single-shot clip: zero scene cuts were detected in this clip (`[Shot 1]` only across all segments. Do not invent hard cuts or `[Shot 2+]` tags). When the view moves, describe only the actual observed directional motion using the matching allowed motion term directly in `timeline[*].visual` without writing the words 'camera' or 'shot' and without stating a destination angle, end framing, or reveal target (do not invent movement when the view is static).")
     elif isinstance(detected_cuts, list) and detected_cuts:
         cut_labels = ", ".join(f"{float(c):.2f}s" for c in detected_cuts)
-        mapping_lines.append(f"- Detected scene-cut timestamps: align segment boundaries and hard-cut transitions (`is_hard_cut: true` + incremented `shot_number`) near [{cut_labels}], and keep all other segment transitions continuous (`is_hard_cut: false`). In continuous non-cut segments, describe actual observed view movement using the matching directional motion term anchored to scene content without writing the words 'camera' or 'shot' (do not invent movement when the view is static).")
+        mapping_lines.append(f"- Detected scene-cut timestamps: align segment boundaries and hard-cut transitions (`is_hard_cut: true` + incremented `shot_number`) near [{cut_labels}], and keep all other segment transitions continuous (`is_hard_cut: false`). In continuous non-cut segments, describe actual observed view movement using only the matching allowed directional motion term without writing the words 'camera' or 'shot' and without stating a destination angle, end framing, or reveal target (do not invent movement when the view is static).")
     else:
-        mapping_lines.append("- Shot-cut discipline: segment count is unrelated to shot count; leave `is_hard_cut` false/omitted and do not increment `shot_number` unless an instantaneous hard camera cut is completely certain. In continuous non-cut segments, describe actual observed view movement using the matching directional motion term anchored to scene content without writing the words 'camera' or 'shot' (do not invent movement when the view is static).")
+        mapping_lines.append("- Shot-cut discipline: segment count is unrelated to shot count. Leave `is_hard_cut` false/omitted and do not increment `shot_number` unless an instantaneous hard camera cut is completely certain. In continuous non-cut segments, describe actual observed view movement using only the matching allowed directional motion term without writing the words 'camera' or 'shot' and without stating a destination angle, end framing, or reveal target (do not invent movement when the view is static).")
 
     bounds_notes: list[str] = []
     pics = resolved_config["declared_downstream_pictures"]
@@ -1250,27 +1284,31 @@ def project_h3_instruction_for_json_schema(assembled_instruction: str, response_
         bounds_notes.append("NO <Video N> tags allowed")
     elif vids is not None:
         if int(resolved_config.get("required_standalone_videos") or 0) > 0:
-            bounds_notes.append(f"at least 1 and at most {vids} videos (IDs 1..{vids}; <Video 1> MUST be declared in standalone_media and retention_analysis)" if vids > 1 else "1 required video (<Video 1>, MUST be declared in standalone_media and retention_analysis)")
+            bounds_notes.append(f"at least 1 and at most {vids} videos (IDs 1..{vids}, <Video 1> MUST be declared in standalone_media and retention_analysis)" if vids > 1 else "1 required video (<Video 1>, MUST be declared in standalone_media and retention_analysis)")
         else:
             bounds_notes.append(f"at most {vids} videos (IDs 1..{vids})" if vids > 1 else "at most 1 video (<Video 1>)")
     if auds == 0:
         bounds_notes.append("NO <Audio N> tags allowed")
     elif auds is not None:
         if int(resolved_config.get("required_standalone_audios") or 0) > 0:
-            bounds_notes.append(f"at least 1 and at most {auds} audios (IDs 1..{auds}; <Audio 1> MUST be declared in standalone_media and retention_analysis)" if auds > 1 else "1 required audio (<Audio 1>, MUST be declared in standalone_media and retention_analysis)")
+            bounds_notes.append(f"at least 1 and at most {auds} audios (IDs 1..{auds}, <Audio 1> MUST be declared in standalone_media and retention_analysis)" if auds > 1 else "1 required audio (<Audio 1>, MUST be declared in standalone_media and retention_analysis)")
         else:
             bounds_notes.append(f"at most {auds} audios (IDs 1..{auds})" if auds > 1 else "at most 1 audio (<Audio 1>)")
     if bounds_notes:
-        mapping_lines.append(f"- Declared media tag limits: {'; '.join(bounds_notes)}.")
+        mapping_lines.append(f"- Declared media tag limits: {', '.join(bounds_notes)}.")
     mapping_lines.extend(media_availability_lines)
     if resolved_config["video_scope"] == "retention_only":
         mapping_lines.append("- `<Video N>` visibility: allowed ONLY inside `retention_analysis` (never in `subjects`, `standalone_media`, `summary`, or `timeline`).")
     elif resolved_config["video_scope"] == "no_timeline":
         mapping_lines.append("- `<Video N>` visibility: never cite `<Video N>` inside `timeline`.")
     if resolved_config["fl2va"] and pics == 1:
-        mapping_lines.append("- FL2VA 1-image mode: `<Picture 1>` only; never invent `<Picture 2>`.")
+        mapping_lines.append("- FL2VA 1-image mode: `<Picture 1>` only. Never invent `<Picture 2>`.")
     if resolved_config["separate_audio1_override"]:
         mapping_lines.append("- Supplied-audio override: when the user request states reference audio is supplied separately, omit `speech_lines` and `sounds` unless explicitly added/changed, set `audio_channels.overall_soundscape` to `'Supplied by <Audio 1>.'` and `audio_channels.non_diegetic_music` to `'No additional music requested.'`.")
+    if resolved_config.get("in_place_replacement") and resolved_config.get("has_vids"):
+        mapping_lines.append("- Downstream `<Video N>` vs VLM-only In-Place Replacement: VLM-only In-Place Replacement applies ONLY when no downstream `<Video N>` tag is referenced. Whenever the request names or edits downstream `<Video N>`, declare `<Video N>` in `standalone_media`, put `'video editing'` first in `summary.task_types`, and open `summary.caption` with `'The target video is an edited version of <Video 1>...'`. Track replacement `<Subject N>: attribute_transfer` (`provenance_pictures` only, `provenance_videos: []`) alongside `<Video 1>: partially_preserved` (or `<Video 1>: attribute_transfer` with `['reference generation']` for motion-only transfer with zero `<Video 1>` scene pixels, and NEVER `<Video 1>: fully_preserved` when edited). Isolate non-replaced `<Video 1>` subjects as their own `<Subject N>` (`provenance_videos: [1]`) (if any actually speak or sing in `<Video 1>` or by explicit user request, attribute their `speech_lines` strictly to their own `<Subject N> (Sx)`; otherwise omit `speech_lines`), numbering `(Sx)` strictly by chronological first vocal event rather than matching `<Subject N>`, and re-anchor `<Picture N>` visual and garment traits positively across `timeline[*].visual`.")
+    if resolved_config.get("dual_role_pic1") and resolved_config.get("has_pics"):
+        mapping_lines.append("- Dual-role `<Picture 1>` + turnaround `<Picture 2..K>`: when `<Picture 1>` is assigned as a fixed first-frame anchor alongside `<Picture 2..K>` subject turnaround images, include `<Picture 1>` in `standalone_media` (`<Picture 1>: fully_preserved` in `retention_analysis`) AND list `[1, 2, ...]` in `<Subject 1>`'s `provenance_pictures` with `['keyframe completion', 'reference generation']`.")
 
     mapping_lines.append(f"Return ONLY valid JSON matching: {skeleton}")
     footer = "\n".join(mapping_lines)
@@ -1470,7 +1508,7 @@ def _format_standalone_media_line(media_type: str, media_id: int, declaration: s
 
 
 def _normalize_bare_h3_media_tags(text: str, config: dict[str, Any] | None = None, defined_subject_ids: set[int] | None = None) -> str:
-    """Wrap bare Subject N / Picture N / Video N / Audio N mentions in <...> when active, and strip em-dashes."""
+    """Wrap bare Subject N / Picture N / Video N / Audio N mentions in <...> only within declared downstream bounds, and normalize em-dashes."""
     if not text:
         return text
     if "\u2014" in text:
@@ -1480,20 +1518,27 @@ def _normalize_bare_h3_media_tags(text: str, config: dict[str, Any] | None = Non
             lambda m: f"<Subject {int(m.group(1))}>" if int(m.group(1)) in defined_subject_ids else m.group(0),
             text,
         )
+    if isinstance(config, dict) and config.get("forbid_all_reference_tags"):
+        return text
     limits = None
     if isinstance(config, dict):
+        raw_pics = config.get("declared_downstream_pictures", config.get("max_pictures"))
+        raw_vids = config.get("declared_downstream_videos", config.get("max_videos"))
+        raw_auds = config.get("declared_downstream_audios", config.get("max_audios"))
         limits = {
-            "Picture": config.get("max_pictures"),
-            "Video": config.get("max_videos"),
-            "Audio": config.get("max_audios"),
+            "Picture": None if raw_pics is None else max(0, int(raw_pics)),
+            "Video": None if raw_vids is None else max(0, int(raw_vids)),
+            "Audio": None if raw_auds is None else max(0, int(raw_auds)),
         }
 
     def _replace(match: re.Match[str]) -> str:
         kind = match.group(1)
         idx = int(match.group(2))
+        if idx < 1:
+            return match.group(0)
         if limits is not None:
             cap = limits.get(kind)
-            if cap is not None and (cap <= 0 or idx > int(cap)):
+            if cap is not None and (cap <= 0 or idx > cap):
                 return match.group(0)
         return f"<{kind} {idx}>"
 
@@ -1517,6 +1562,23 @@ def _strip_invalid_h3_tags_from_text(text: str, invalid_tags: set[str]) -> str:
     return cleaned
 
 
+def _salvage_animal_sound_speech_entry(raw_speech: dict[str, Any], valid_subjects: set[str] | None = None) -> tuple[str, str] | None:
+    spoken_raw = str(raw_speech.get("spoken_content") or "").strip()
+    spoken_raw = _H3_LEADING_CHANNEL_RE.sub("", spoken_raw).strip()
+    inline_d = _H3_INLINE_D_TAG_RE.match(spoken_raw)
+    spoken_content = inline_d.group(2).strip() if inline_d else spoken_raw
+    m_animal = _H3_ANIMAL_SOUND_D_RE.match(spoken_content)
+    if not m_animal:
+        return None
+    sound_token = m_animal.group(1).lower()
+    alias = _H3_LEADING_CHANNEL_RE.sub("", str(raw_speech.get("speaker_alias") or "").strip()).strip()
+    subj_match = _H3_SUBJECT_TAG_RE.search(alias)
+    subj_tag = f"<Subject {subj_match.group(1)}>" if subj_match else ""
+    if subj_tag and valid_subjects is not None and subj_tag not in valid_subjects:
+        subj_tag = ""
+    return (sound_token, f"{subj_tag} produces a {sound_token} sound." if subj_tag else f"Distinct {sound_token} animal vocalization.")
+
+
 def _normalize_h3_speech_entry(raw_speech: dict[str, Any], default_lang: str) -> dict[str, Any] | None:
     spoken_raw = str(raw_speech.get("spoken_content") or "").strip()
     spoken_raw = _H3_LEADING_CHANNEL_RE.sub("", spoken_raw).strip()
@@ -1530,7 +1592,7 @@ def _normalize_h3_speech_entry(raw_speech: dict[str, Any], default_lang: str) ->
     else:
         spoken_content = spoken_raw
 
-    if _is_h3_placeholder(spoken_content) or _H3_NON_VERBAL_D_RE.match(spoken_content):
+    if _is_h3_placeholder(spoken_content) or _H3_NON_VERBAL_D_RE.match(spoken_content) or _H3_ANIMAL_SOUND_D_RE.match(spoken_content):
         return None
 
     alias = _H3_LEADING_CHANNEL_RE.sub("", str(raw_speech.get("speaker_alias") or "S1").strip()).strip()
@@ -1555,6 +1617,125 @@ def _normalize_h3_speech_entry(raw_speech: dict[str, Any], default_lang: str) ->
         subject_tag = desc_prefix if desc_prefix else ""
 
     return {"enabled": True, "speaker": speaker_id, "subject": subject_tag, "language": lang, "delivery": delivery_before, "text": spoken_content, "post_note": post_note}
+
+
+_AUTO_DEFAULT_AUDIO_REF_SX_DECL = "the vocal-timbre reference providing voice characteristics and delivery style for <Subject 1> (S1)."
+
+
+def _renumber_h3_timeline_speakers(segments: list[dict[str, Any]], definitions: list[dict[str, Any]], retention_lines: list[str]) -> list[str]:
+    """Deterministically renumber timeline `(Sx)` IDs in chronological first-vocal-event order and sync `<Audio k>` declarations."""
+    next_idx = 1
+
+    def _alloc_sx() -> str:
+        nonlocal next_idx
+        tok = f"S{next_idx}"
+        next_idx += 1
+        return tok
+
+    subject_to_sx: dict[str, str] = {}
+    raw_to_sx: dict[str, str] = {}
+    raw_claimed_by_subject: dict[str, str] = {}
+    desc_to_sx: dict[str, str] = {}
+
+    for seg in segments:
+        raw_speech = seg.get("speech")
+        sp_items = raw_speech if isinstance(raw_speech, list) else ([raw_speech] if isinstance(raw_speech, dict) else [])
+        for sp in sp_items:
+            if not isinstance(sp, dict) or not sp.get("enabled"):
+                continue
+            raw_speaker = str(sp.get("speaker") or "").strip()
+            if not raw_speaker:
+                continue
+            atomic_tokens = re.findall(r"S[1-9][0-9]*", raw_speaker)
+            if not atomic_tokens:
+                continue
+            subj = str(sp.get("subject") or "").strip()
+            subj_tags = [f"<Subject {m}>" for m in _H3_SUBJECT_TAG_RE.findall(subj)]
+
+            if len(atomic_tokens) == 1:
+                raw_tok = atomic_tokens[0]
+                if len(subj_tags) == 1:
+                    subj_key = subj_tags[0]
+                    if subj_key not in subject_to_sx:
+                        subject_to_sx[subj_key] = _alloc_sx()
+                    canon_sx = subject_to_sx[subj_key]
+                    raw_to_sx.setdefault(raw_tok, canon_sx)
+                    raw_claimed_by_subject.setdefault(raw_tok, subj_key)
+                elif subj and not subj_tags:
+                    norm_desc = " ".join(subj.lower().split())
+                    if norm_desc in desc_to_sx:
+                        canon_sx = desc_to_sx[norm_desc]
+                    elif raw_tok in raw_to_sx and raw_tok not in raw_claimed_by_subject:
+                        canon_sx = raw_to_sx[raw_tok]
+                        desc_to_sx[norm_desc] = canon_sx
+                    else:
+                        canon_sx = _alloc_sx()
+                        desc_to_sx[norm_desc] = canon_sx
+                        if raw_tok not in raw_claimed_by_subject:
+                            raw_to_sx.setdefault(raw_tok, canon_sx)
+                else:
+                    if raw_tok not in raw_to_sx:
+                        raw_to_sx[raw_tok] = _alloc_sx()
+                    canon_sx = raw_to_sx[raw_tok]
+            else:
+                mapped_toks: list[str] = []
+                if len(subj_tags) == len(atomic_tokens) and len(subj_tags) > 1:
+                    for s_tag, r_tok in zip(subj_tags, atomic_tokens):
+                        if s_tag not in subject_to_sx:
+                            subject_to_sx[s_tag] = _alloc_sx()
+                        c_tok = subject_to_sx[s_tag]
+                        raw_to_sx.setdefault(r_tok, c_tok)
+                        raw_claimed_by_subject.setdefault(r_tok, s_tag)
+                        mapped_toks.append(c_tok)
+                else:
+                    for r_tok in atomic_tokens:
+                        if r_tok not in raw_to_sx:
+                            raw_to_sx[r_tok] = _alloc_sx()
+                        mapped_toks.append(raw_to_sx[r_tok])
+                canon_sx = ",".join(sorted(set(mapped_toks), key=lambda t: int(t[1:])))
+
+            sp["speaker"] = canon_sx
+            if sp.get("raw"):
+                d_split = str(sp["raw"]).split("<d>", 1)
+                if len(d_split) == 2:
+                    d_head = re.sub(r"\(\s*S[1-9][0-9]*(?:\s*,\s*S[1-9][0-9]*)*\s*\)", f"({canon_sx})", d_split[0], count=1)
+                    sp["raw"] = f"{d_head}<d>{d_split[1]}"
+
+    if not subject_to_sx:
+        return retention_lines
+
+    first_speaking_subject = next((subj for subj, sx in subject_to_sx.items() if sx == "S1"), None)
+
+    def _sync_audio_sx_text(text: str, *, is_auto_default: bool = False) -> str:
+
+        def _repl(m: re.Match[str]) -> str:
+            subj_num, ws = m.group(1), m.group(2)
+            canon_subj = f"<Subject {subj_num}>"
+            if is_auto_default and canon_subj == "<Subject 1>" and "<Subject 1>" not in subject_to_sx and first_speaking_subject:
+                return f"{first_speaking_subject}{ws}(S1)"
+            if canon_subj in subject_to_sx:
+                return f"{canon_subj}{ws}({subject_to_sx[canon_subj]})"
+            return m.group(0)
+
+        return re.sub(r"<Subject\s+(\d+)>(\s*)\(\s*S[1-9][0-9]*\s*\)", _repl, text)
+
+    for entry in definitions:
+        is_audio_def = entry.get("kind") == "audio" or str(entry.get("subject_id") or "").startswith("<Audio ") or bool(re.match(r"^\s*<Audio\s+\d+>", str(entry.get("raw") or "")))
+        if not is_audio_def:
+            continue
+        is_auto = bool(entry.get("auto_default_decl")) or _AUTO_DEFAULT_AUDIO_REF_SX_DECL in str(entry.get("text") or "") or _AUTO_DEFAULT_AUDIO_REF_SX_DECL in str(entry.get("raw") or "")
+        if entry.get("text"):
+            entry["text"] = _sync_audio_sx_text(str(entry["text"]), is_auto_default=is_auto)
+        if entry.get("raw"):
+            entry["raw"] = _sync_audio_sx_text(str(entry["raw"]), is_auto_default=is_auto)
+
+    synced_retention: list[str] = []
+    for line in retention_lines:
+        if re.match(r"^\s*<Audio\s+\d+>\s*:", line):
+            synced_retention.append(_sync_audio_sx_text(line, is_auto_default=False))
+        else:
+            synced_retention.append(line)
+    return synced_retention
 
 
 def validate_compiled_h3_prompt(prompt: str, config: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -1679,6 +1860,52 @@ def validate_compiled_h3_prompt(prompt: str, config: dict[str, Any] | None = Non
         if first_vis and "<Picture 1>" not in first_vis.group(1):
             warnings.append("FL2VA preset expects opening [VISUAL] segment to reference '<Picture 1>'.")
 
+    seen_sx_order: list[str] = []
+    seen_sx_set: set[str] = set()
+    subject_sx_map: dict[str, str] = {}
+    sx_order_error: str | None = None
+    subj_sx_consistency_error: str | None = None
+    for m_sp in re.finditer(r"^\[SPEECH\]:\s*(.+)$", tl_section, re.MULTILINE):
+        sp_line = m_sp.group(1).strip()
+        pre_d = sp_line.split("<d>", 1)[0].strip()
+        spk_m = re.search(r"\(\s*(S[1-9][0-9]*(?:\s*,\s*S[1-9][0-9]*)*)\s*\)", pre_d)
+        if not spk_m:
+            continue
+        atomic_sx = [tok.strip() for tok in spk_m.group(1).split(",") if tok.strip()]
+        speaker_head = pre_d[:spk_m.start()].strip()
+        for tok in atomic_sx:
+            if tok not in seen_sx_set:
+                expected_tok = f"S{len(seen_sx_order) + 1}"
+                if tok != expected_tok and sx_order_error is None:
+                    sx_order_error = f"Timeline '[SPEECH]:' speaker IDs must appear in strict chronological order starting at (S1); found '({tok})' before '({expected_tok})' in '[SPEECH]: {sp_line[:80]}'."
+                seen_sx_set.add(tok)
+                seen_sx_order.append(tok)
+        head_subjects = [f"<Subject {n}>" for n in _H3_SUBJECT_TAG_RE.findall(speaker_head)]
+        if len(atomic_sx) == 1 and len(head_subjects) == 1:
+            subj_label, cur_sx = head_subjects[0], atomic_sx[0]
+            prev_sx = subject_sx_map.get(subj_label)
+            if prev_sx is None:
+                subject_sx_map[subj_label] = cur_sx
+            elif prev_sx != cur_sx and subj_sx_consistency_error is None:
+                subj_sx_consistency_error = f"Timeline '[SPEECH]:' assigns inconsistent speaker IDs '({prev_sx})' and '({cur_sx})' to '{subj_label}'."
+    if sx_order_error:
+        errors.append(sx_order_error)
+    if subj_sx_consistency_error:
+        errors.append(subj_sx_consistency_error)
+
+    summary_task_tags: list[str] = []
+    if sum_text:
+        tm_sum = re.match(r"^\s*\[([^\]]+)\]", sum_text)
+        if tm_sum:
+            summary_task_tags = [part.strip() for part in tm_sum.group(1).split("+") if part.strip()]
+    if "video editing" in summary_task_tags:
+        if any(lbl.startswith("<Video") and marker == "fully_preserved" for lbl, marker in ret_entries.items()):
+            errors.append("Active 'video editing' task forbids '<Video N>: fully_preserved' in retention_analysis (use 'partially_preserved' when scene/camera content remains visible, or 'attribute_transfer' under '[reference generation]' for pure motion-only transfer).")
+        if summary_task_tags[0] != "video editing":
+            warnings.append("'video editing' should be placed first in summary: task brackets.")
+        if not re.search(r"edited version of <Video \d+>", sum_text, re.IGNORECASE):
+            warnings.append("Active 'video editing' task expects summary: to open with 'The target video is an edited version of <Video N>...'.")
+
     if "<d>" in soundscape_val or "</d>" in soundscape_val:
         errors.append("Dialogue tags '<d>...</d>' are forbidden inside 'overall_soundscape:'.")
 
@@ -1788,6 +2015,23 @@ def compile_h3_json_to_prompt_state(
     retention_lines: list[str] = []
 
     if envelope != "standalone_4":
+        attr_transfer_subject_ids: set[int] = set()
+        if isinstance(doc.get("retention_analysis"), list):
+            for ret_item in doc["retention_analysis"]:
+                if isinstance(ret_item, dict):
+                    t_type = str(ret_item.get("target_type") or "").strip()
+                    t_marker = str(ret_item.get("marker") or ret_item.get("relationship_marker") or "").strip()
+                    if t_type == "Subject" and t_marker == "attribute_transfer":
+                        t_id = _safe_positive_int(ret_item.get("target_id"), 0)
+                        if t_id >= 1:
+                            attr_transfer_subject_ids.add(t_id)
+                elif isinstance(ret_item, str):
+                    m_str = re.match(r"^\s*<Subject\s+(\d+)>\s*:\s*attribute_transfer\b", ret_item)
+                    if m_str:
+                        attr_transfer_subject_ids.add(int(m_str.group(1)))
+
+        is_state_c_omit = envelope == "any2va_5_or_6" and config is not None and config.get("retention_schema_mode") == "omit"
+
         # 1. Subjects (supports new `subjects` array and legacy `subject_definitions` array).
         if isinstance(doc.get("subjects"), list):
             for idx, item in enumerate(doc["subjects"], 1):
@@ -1815,8 +2059,10 @@ def compile_h3_json_to_prompt_state(
                 vid_ids = [_safe_positive_int(v, 0) for v in raw_vids] if isinstance(raw_vids, list) else []
                 vid_ids = [v for v in vid_ids if v >= 1]
                 raw_prov = str(item.get("provenance_reference") or "").strip()
-                if envelope == "standalone_5" and policy == "ignore":
+                if (envelope == "standalone_5" and policy == "ignore") or is_state_c_omit:
                     prov_mode, pic_ids, vid_ids, raw_prov = "none", [], [], ""
+                elif pic_ids and vid_ids and s_id in attr_transfer_subject_ids:
+                    vid_ids = []
                 raw_line = _format_subject_line(s_id, desc, def_syntax, prov_mode, pic_ids, raw_prov, vid_ids)
                 definitions.append({"kind": "subject", "id": s_id, "text": desc, "subject_id": f"<Subject {s_id}>", "raw": raw_line})
         elif isinstance(doc.get("subject_definitions"), list):
@@ -1833,7 +2079,7 @@ def compile_h3_json_to_prompt_state(
                 num_match = _H3_FIRST_INT_RE.search(subj_id)
                 d_id = int(num_match.group(0)) if num_match else idx
                 desc = str(item.get("description") or "").strip()
-                prov = "" if envelope == "standalone_5" else str(item.get("provenance_reference") or "").strip()
+                prov = "" if (envelope == "standalone_5" or is_state_c_omit) else str(item.get("provenance_reference") or "").strip()
                 if kind == "subject":
                     raw_line = _format_subject_line(d_id, desc, def_syntax, raw_provenance=prov)
                 else:
@@ -1896,9 +2142,35 @@ def compile_h3_json_to_prompt_state(
                         if target and marker:
                             retention_lines.append(f"{target}: {marker} - {descriptor}" if descriptor else f"{target}: {marker}")
 
-        if envelope != "standalone_5" and config and int(config.get("required_standalone_videos") or 0) > 0:
-            has_video1_def = any((d.get("kind") == "video" and d.get("id") == 1) or bool(re.search(r"<Video\s+1>", str(d.get("raw") or ""))) for d in definitions)
-            if not has_video1_def:
+        if envelope != "standalone_5":
+            allowed_def_tags = set((config or {}).get("def_tags") or ("Subject", "Picture", "Video", "Audio"))
+            video_scope = str((config or {}).get("video_scope") or "")
+            defined_standalone_keys: set[tuple[str, int]] = set()
+            for d in definitions:
+                dkind = str(d.get("kind") or "").lower()
+                if dkind in ("picture", "video", "audio") and isinstance(d.get("id"), int):
+                    defined_standalone_keys.add((dkind.capitalize(), int(d["id"])))
+                else:
+                    m_lead = re.match(r"^\s*<(Picture|Video|Audio)\s+(\d+)>", str(d.get("raw") or ""))
+                    if m_lead:
+                        defined_standalone_keys.add((m_lead.group(1), int(m_lead.group(2))))
+
+            def _default_video_decl() -> str:
+                if "video editing" in task_types:
+                    return "the source video supplying camera movement, choreography, timing, and scene progression for the target edit."
+                if "video continuation" in task_types:
+                    return "the source video continued into the target timeline."
+                return "the reference video supplying motion, camera movement, and timing."
+
+            def _default_audio_decl(marker: str = "") -> str:
+                if marker in ("fully_copy", "partially_copy") or (not marker and config and config.get("audio_mode") != "audio_reference"):
+                    return "the reused soundtrack audio track."
+                has_subj1 = any(d.get("kind") == "subject" and d.get("id") == 1 for d in definitions)
+                if config and config.get("allow_audio_ref_sx") and has_subj1:
+                    return _AUTO_DEFAULT_AUDIO_REF_SX_DECL
+                return "the vocal-timbre reference providing voice characteristics and delivery style."
+
+            if config and int(config.get("required_standalone_videos") or 0) > 0 and ("Video", 1) not in defined_standalone_keys:
                 video1_decl = ""
                 for rl in retention_lines:
                     m_ret = re.match(r"^\s*<Video\s+1>\s*:\s*[^-]+-\s*(.+?)\s*$", rl)
@@ -1908,32 +2180,50 @@ def compile_h3_json_to_prompt_state(
                             video1_decl += "."
                         break
                 if not video1_decl:
-                    video1_decl = "the source video providing the base scene, motion, and camera movement."
+                    video1_decl = _default_video_decl()
                 raw_video1 = _format_standalone_media_line("Video", 1, video1_decl, def_syntax)
                 definitions.append({"kind": "video", "id": 1, "text": video1_decl, "subject_id": "<Video 1>", "raw": raw_video1})
+                defined_standalone_keys.add(("Video", 1))
 
-        if envelope != "standalone_5" and config and int(config.get("required_standalone_audios") or 0) > 0:
-            has_audio1_def = any((d.get("kind") == "audio" and d.get("id") == 1) or bool(re.search(r"<Audio\s+1>", str(d.get("raw") or ""))) for d in definitions)
-            if not has_audio1_def:
+            if config and int(config.get("required_standalone_audios") or 0) > 0 and ("Audio", 1) not in defined_standalone_keys:
                 audio1_decl = ""
+                audio1_marker = ""
                 for rl in retention_lines:
-                    m_ret = re.match(r"^\s*<Audio\s+1>\s*:\s*[^-]+-\s*(.+?)\s*$", rl)
-                    if m_ret and m_ret.group(1).strip():
-                        audio1_decl = m_ret.group(1).strip()
-                        if not audio1_decl.endswith("."):
-                            audio1_decl += "."
+                    m_ret = re.match(r"^\s*<Audio\s+1>\s*:\s*([a-z_]+)\s*-\s*(.+?)\s*$", rl)
+                    if m_ret:
+                        audio1_marker = m_ret.group(1).strip()
+                        if m_ret.group(2).strip():
+                            audio1_decl = m_ret.group(2).strip()
+                            if not audio1_decl.endswith("."):
+                                audio1_decl += "."
                         break
                 if not audio1_decl:
-                    if config.get("audio_mode") == "audio_reference":
-                        has_subj1 = any(d.get("kind") == "subject" and d.get("id") == 1 for d in definitions)
-                        if config.get("allow_audio_ref_sx") and has_subj1:
-                            audio1_decl = "the vocal-timbre reference providing voice characteristics and delivery style for <Subject 1> (S1)."
-                        else:
-                            audio1_decl = "the vocal-timbre reference providing voice characteristics and delivery style."
-                    else:
-                        audio1_decl = "the reused soundtrack audio track."
+                    audio1_decl = _default_audio_decl(audio1_marker)
                 raw_audio1 = _format_standalone_media_line("Audio", 1, audio1_decl, def_syntax)
                 definitions.append({"kind": "audio", "id": 1, "text": audio1_decl, "subject_id": "<Audio 1>", "raw": raw_audio1})
+                defined_standalone_keys.add(("Audio", 1))
+
+            for rl in retention_lines:
+                m_ret = re.match(r"^\s*<(Video|Audio)\s+(\d+)>\s*:\s*([a-z_]+)(?:\s*-\s*(.+?))?\s*$", rl)
+                if not m_ret:
+                    continue
+                r_kind, r_id, r_marker = m_ret.group(1), int(m_ret.group(2)), m_ret.group(3).strip()
+                if (r_kind, r_id) in defined_standalone_keys:
+                    continue
+                if r_kind == "Video":
+                    if video_scope == "retention_only" or "Video" not in allowed_def_tags:
+                        continue
+                    v_decl = _default_video_decl()
+                    raw_v = _format_standalone_media_line("Video", r_id, v_decl, def_syntax)
+                    definitions.append({"kind": "video", "id": r_id, "text": v_decl, "subject_id": f"<Video {r_id}>", "raw": raw_v})
+                    defined_standalone_keys.add(("Video", r_id))
+                elif r_kind == "Audio":
+                    if "Audio" not in allowed_def_tags:
+                        continue
+                    a_decl = _default_audio_decl(r_marker)
+                    raw_a = _format_standalone_media_line("Audio", r_id, a_decl, def_syntax)
+                    definitions.append({"kind": "audio", "id": r_id, "text": a_decl, "subject_id": f"<Audio {r_id}>", "raw": raw_a})
+                    defined_standalone_keys.add(("Audio", r_id))
 
     # 4. Timeline.
     raw_timeline = doc.get("timeline")
@@ -1979,6 +2269,13 @@ def compile_h3_json_to_prompt_state(
     if (config or {}).get("music_na_required"):
         non_diegetic_music = "N/A"
 
+    if "definitions" in locals():
+        valid_subjects: set[str] = {f"<Subject {d['id']}>" for d in definitions if isinstance(d, dict) and d.get("kind") == "subject" and isinstance(d.get("id"), int) and d["id"] >= 1}
+    elif isinstance(doc.get("subjects"), list) and (config or {}).get("envelope") != "standalone_5":
+        valid_subjects = {f"<Subject {int(s['id'])}>" for s in doc["subjects"] if isinstance(s, dict) and isinstance(s.get("id"), int) and int(s["id"]) >= 1}
+    else:
+        valid_subjects = set()
+
     segments: list[dict[str, Any]] = []
     prev_end = 0.0
     shot_counter = 1
@@ -2017,6 +2314,9 @@ def compile_h3_json_to_prompt_state(
             else:
                 has_shot = False
 
+        raw_sounds = _H3_LEADING_CHANNEL_RE.sub("", str(seg.get("sounds") or "").strip()).strip()
+        sounds_text = "" if _is_h3_placeholder(raw_sounds) else raw_sounds
+
         normalized_speech: list[dict[str, Any]] = []
         raw_speech_list = seg.get("speech_lines")
         if isinstance(raw_speech_list, list):
@@ -2028,6 +2328,16 @@ def compile_h3_json_to_prompt_state(
         else:
             candidates = []
         for sp_cand in candidates:
+            salvaged = _salvage_animal_sound_speech_entry(sp_cand, valid_subjects)
+            if salvaged is not None:
+                if not re.search(rf"\b{re.escape(salvaged[0][:4])}", sounds_text, re.IGNORECASE):
+                    if sounds_text:
+                        if not sounds_text.endswith((".", "!", "?")):
+                            sounds_text += "."
+                        sounds_text = f"{sounds_text} {salvaged[1]}"
+                    else:
+                        sounds_text = salvaged[1]
+                continue
             norm_sp = _normalize_h3_speech_entry(sp_cand, "English")
             if norm_sp is not None:
                 normalized_speech.append(norm_sp)
@@ -2045,8 +2355,6 @@ def compile_h3_json_to_prompt_state(
         else:
             speech_field = normalized_speech
 
-        raw_sounds = _H3_LEADING_CHANNEL_RE.sub("", str(seg.get("sounds") or "").strip()).strip()
-        sounds_text = "" if _is_h3_placeholder(raw_sounds) else raw_sounds
         raw_music = _H3_LEADING_CHANNEL_RE.sub("", str(seg.get("music") or "").strip()).strip()
         music_text = "" if _is_h3_placeholder(raw_music) else raw_music
         if audio_mode == "audio_reference" and _H3_AUDIO_TAG_RE.search(music_text):
@@ -2092,6 +2400,21 @@ def compile_h3_json_to_prompt_state(
         seg["visual"] = _normalize_bare_h3_media_tags(seg["visual"], config, defined_subject_ids)
         seg["sounds"]["text"] = _normalize_bare_h3_media_tags(seg["sounds"]["text"], config, defined_subject_ids)
         seg["music"]["text"] = _normalize_bare_h3_media_tags(seg["music"]["text"], config, defined_subject_ids)
+        sp_items = seg["speech"] if isinstance(seg["speech"], list) else [seg["speech"]]
+        for sp in sp_items:
+            if isinstance(sp, dict) and sp.get("enabled"):
+                if sp.get("subject"):
+                    sp["subject"] = _normalize_bare_h3_media_tags(sp["subject"], config, defined_subject_ids)
+                if sp.get("delivery"):
+                    sp["delivery"] = _normalize_bare_h3_media_tags(sp["delivery"], config, defined_subject_ids)
+                if sp.get("post_note"):
+                    sp["post_note"] = _normalize_bare_h3_media_tags(sp["post_note"], config, defined_subject_ids)
+                if sp.get("raw"):
+                    d_match = re.match(r"^(.*?)(<d>\[[^\]]*\]\s*.*?</d>)(.*)$", str(sp["raw"]), flags=re.DOTALL)
+                    if d_match:
+                        pre = _normalize_bare_h3_media_tags(d_match.group(1), config, defined_subject_ids)
+                        post = _normalize_bare_h3_media_tags(d_match.group(3), config, defined_subject_ids)
+                        sp["raw"] = f"{pre}{d_match.group(2)}{post}".strip()
 
     # Tag bound verification (honors flexible None bounds while rejecting <= 0 or > explicit max).
     if config and policy != "ignore":
@@ -2138,6 +2461,8 @@ def compile_h3_json_to_prompt_state(
                     seg["sounds"]["enabled"] = bool(seg["sounds"]["text"])
                     seg["music"]["text"] = _strip_invalid_h3_tags_from_text(seg["music"]["text"], invalid_set)
                     seg["music"]["enabled"] = bool(seg["music"]["text"])
+
+    retention_lines = _renumber_h3_timeline_speakers(segments, definitions, retention_lines)
 
     if compiler_mode == "base":
         base_state = default_h3_base_prompt_state()

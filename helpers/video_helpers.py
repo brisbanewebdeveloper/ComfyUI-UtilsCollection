@@ -29,14 +29,15 @@ from PIL import Image
 from PIL.PngImagePlugin import PngInfo
 from tqdm import tqdm
 
+from .helper_functions import is_path_within_roots, resolve_contained_path
+
 VIDEO_EXTENSIONS = {".avi", ".flv", ".m2ts", ".m4v", ".mkv", ".mov", ".mp4", ".mpeg", ".mpg", ".mts", ".ts", ".webm", ".wmv"}
 
 
 def normalize_video_path(path: str) -> str:
-    if not isinstance(path, str):
-        return ""
-    path = path.strip().replace("\\", "/")
-    return os.path.abspath(os.path.normpath(path)) if path else ""
+    if not path:
+        return path
+    return resolve_contained_path(path, label="video_path")
 
 
 def is_video_file(path: str) -> bool:
@@ -49,6 +50,7 @@ def is_video_file(path: str) -> bool:
 
 
 def list_video_files(directory: str) -> list[str]:
+    directory = resolve_contained_path(directory, label="directory")
     return sorted(os.path.join(directory, name) for name in os.listdir(directory) if os.path.isfile(os.path.join(directory, name)) and is_video_file(os.path.join(directory, name)))
 
 
@@ -840,7 +842,11 @@ def split_h3_video_components_into_segments(video: Any, megapixels: float = 0.5,
                     raise ValueError("Start timestamp rounds past the end of the reference video.")
                 start_sec = start_offset_candidate / 24.0
                 dur_sec = max(1, full_total_frames - start_offset_candidate) / 24.0
-                windowed_video = InputImpl.VideoFromFile(video.get_stream_source(), start_time=start_sec, duration=dur_sec)
+                base_start = float(video.get_active_trim_window()[0]) if hasattr(video, "get_active_trim_window") else 0.0
+                crop_rect = getattr(video, "_VideoFromFile__crop", None)
+                if crop_rect is None and hasattr(video, "get_active_crop_rect"):
+                    crop_rect = video.get_active_crop_rect()
+                windowed_video = InputImpl.VideoFromFile(video.get_stream_source(), start_time=base_start + start_sec, duration=dur_sec, crop=crop_rect)
                 components = cached_h3_reference_components(windowed_video, megapixels, cache_long_window=True, cache_large_clips=cache_large_clips)
                 window_start_frame = start_offset_candidate
             except ValueError:
@@ -1185,10 +1191,13 @@ async def handle_uc_video_upload(request: Any) -> Any:
         return web.json_response({"error": f"Video extension {ext!r} not allowed. Supported: {', '.join(sorted(_ALLOWED_VIDEO_EXTS))}"}, status=400)
 
     clean_stem = re.sub(r"[^A-Za-z0-9_\- ]", "_", stem).strip().strip(".") or "video"
+    if subfolder and (os.path.isabs(subfolder) or ".." in subfolder.replace("\\", "/").split("/")):
+        return web.json_response({"error": "Invalid subfolder path (path traversal blocked)."}, status=400)
+
     input_base = os.path.realpath(folder_paths.get_input_directory())
     target_dir = os.path.realpath(os.path.join(input_base, subfolder)) if subfolder else input_base
 
-    if os.path.commonpath([input_base, target_dir]) != input_base:
+    if not is_path_within_roots(target_dir, (input_base, )):
         return web.json_response({"error": "Invalid subfolder path (path traversal blocked)."}, status=400)
 
     os.makedirs(target_dir, exist_ok=True)
